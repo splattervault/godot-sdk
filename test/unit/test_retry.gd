@@ -17,7 +17,7 @@ func _pipeline(transport, clock, max_attempts: int = 3):
 	return p
 
 
-func _get() -> Dictionary:
+func _public_read_spec() -> Dictionary:
 	return {"method": "GET", "path": "/player-data/games/42/public", "safe": true}
 
 
@@ -26,7 +26,7 @@ func test_503_then_success_waits_the_backoff() -> void:
 	var clock := FakeClock.new()
 	t.on(ROUTE, 503, {"error": "data_busy", "message": "Busy."})
 	t.on(ROUTE, 200, {"data": {}})
-	var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 	check_ok(r, "second send succeeds")
 	check_eq(t.count(ROUTE), 2, "two sends")
 	check_eq(clock.delays, [0.5], "waited the first backoff")
@@ -38,7 +38,7 @@ func test_retry_after_is_honoured() -> void:
 	var clock := FakeClock.new()
 	t.on(ROUTE, 503, {"error": "data_busy", "message": "Busy."}, {"Retry-After": "2"})
 	t.on(ROUTE, 200, {"data": {}})
-	var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 	check_ok(r, "succeeds after the wait")
 	check_eq(clock.delays, [2.0], "waited Retry-After")
 	done()
@@ -50,7 +50,7 @@ func test_retry_after_as_http_date() -> void:
 	clock.wall = Util.parse_http_date("Sun, 15 Nov 2026 01:20:00 GMT") - 3.0
 	t.on(ROUTE, 429, {"error": "rate_limited", "message": "Slow down."}, {"Retry-After": "Sun, 15 Nov 2026 01:20:00 GMT"})
 	t.on(ROUTE, 200, {"data": {}})
-	var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 	check_ok(r, "succeeds after the date")
 	check_eq(clock.delays, [3.0], "waited until the date")
 	done()
@@ -60,7 +60,7 @@ func test_long_retry_after_is_not_waited_out() -> void:
 	var t := FakeTransport.new()
 	var clock := FakeClock.new()
 	t.on(ROUTE, 429, {"error": "rate_limited", "message": "Slow down."}, {"Retry-After": "30"})
-	var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 	check_error(r, "rate_limited", 429, "gives up")
 	check_eq(r.error.retry_after, 30.0, "the error carries Retry-After for the game")
 	check_eq(t.count(ROUTE), 1, "sent once")
@@ -72,7 +72,7 @@ func test_attempts_are_capped_and_backoff_doubles() -> void:
 	var t := FakeTransport.new()
 	var clock := FakeClock.new()
 	t.on(ROUTE, 503, {"error": "data_busy", "message": "Busy."})
-	var r: SVResult = await _pipeline(t, clock, 4).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock, 4).send(_public_read_spec(), "")
 	check_error(r, "data_busy", 503, "gives up after the last attempt")
 	check_eq(t.count(ROUTE), 4, "max_attempts sends")
 	check_eq(clock.delays, [0.5, 1.0, 2.0], "doubling backoff")
@@ -85,7 +85,7 @@ func test_transient_statuses_are_repeated() -> void:
 		var clock := FakeClock.new()
 		t.on(ROUTE, status, {"error": "x", "message": "Busy."})
 		t.on(ROUTE, 200, {"data": {}})
-		var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+		var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 		check(r.ok, "%d then 200 succeeds" % status)
 		check_eq(t.count(ROUTE), 2, "%d is sent again" % status)
 	done()
@@ -96,7 +96,7 @@ func test_other_statuses_are_never_repeated() -> void:
 		var t := FakeTransport.new()
 		var clock := FakeClock.new()
 		t.on(ROUTE, status, {"error": "x", "message": "No."})
-		var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+		var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 		check(not r.ok, "%d fails" % status)
 		check_eq(t.count(ROUTE), 1, "%d is sent once" % status)
 	done()
@@ -108,7 +108,7 @@ func test_network_failures_are_repeated_for_safe_calls() -> void:
 	t.fail(ROUTE, "network")
 	t.fail(ROUTE, "timeout")
 	t.on(ROUTE, 200, {"data": {}})
-	var r: SVResult = await _pipeline(t, clock).send(_get(), "")
+	var r: SVResult = await _pipeline(t, clock).send(_public_read_spec(), "")
 	check_ok(r, "third send succeeds")
 	check_eq(t.count(ROUTE), 3, "three sends")
 	done()

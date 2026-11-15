@@ -37,11 +37,14 @@ func test_single_flight_shares_one_run() -> void:
 func test_waiter_starting_a_new_run_inside_the_wake_up() -> void:
 	var sf := SingleFlight.new()
 	var results := []
-	var first := func(): results.append(["first", await sf.run(_slow.bind(1))])
+	# Bound outside the lambdas: Godot 4.2 resolves a method Callable named inside a lambda against a null self.
+	var slow_one := _slow.bind(1)
+	var quick_two := _quick.bind(2)
+	var first := func(): results.append(["first", await sf.run(slow_one)])
 	var chained := func():
-		var a = await sf.run(_slow.bind(1))
+		var a = await sf.run(slow_one)
 		results.append(["chained-a", a])
-		var b = await sf.run(_quick.bind(2))
+		var b = await sf.run(quick_two)
 		results.append(["chained-b", b])
 	first.call()
 	chained.call()

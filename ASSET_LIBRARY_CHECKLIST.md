@@ -6,7 +6,7 @@ submit until every box is ticked.** Nothing here has been submitted.
 
 ## Before the first submission
 
-- [ ] `test/run.sh` passes on Godot 4.2 (the floor) and on the newest stable 4.x, unit and integration (both runs).
+- [x] `test/run.sh` passes on Godot 4.2 (the floor) and on the newest stable 4.x, unit and integration (both runs). (4.2.2 and 4.7.2, 2026-11-15)
 - [ ] The demo scene runs in the editor against the mock (`node tools/sdk-mock/server.mjs --port 8787`; `base_url`
       `http://127.0.0.1:8787/rest`, `game_id` 4242)
       and against a real test game.

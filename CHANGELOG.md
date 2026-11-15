@@ -5,10 +5,7 @@ All notable changes to the SplatterVault Godot add-on. Versions follow [Semantic
 
 ## 0.1.0 (preview) - unreleased
 
-**Not yet run in the engine.** Written and checked without a Godot binary: `test/lint.mjs` passes and every engine
-API used is checked against the Godot 4.2 class reference (`test/API_CHECKLIST.md`), but the GDScript has not been
-parsed or executed by Godot, and the unit and integration suites (`test/run.sh`) have not run yet. Remove this note
-once `test/run.sh` passes on Godot 4.2.
+**Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 (the floor) and 4.7.2 (headless, official Linux builds): 107 unit tests, and both integration runs against the vendored API mock (`tools/sdk-mock`), with no script errors; the demo project opens with the plugin and autoload enabled. Not yet run: a real Quest (Meta) or Steam sign-in, and exported builds.
 
 ### Added
 
