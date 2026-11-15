@@ -1,0 +1,8 @@
+# Godot 4
+.godot/
+*.translation
+export_presets.cfg
+.parse-error.log
+# Import settings Godot writes next to assets when this project is opened (icon.svg.import, ...). An add-on ships
+# without them: Godot re-imports the assets in the game's own project.
+*.import

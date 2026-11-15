@@ -1,0 +1,97 @@
+name: CI
+
+# Runs the add-on's tests on the oldest supported Godot (the newest 4.2.x patch) and on the newest 4.x stable, both the
+# official Linux builds from github.com/godotengine/godot releases, each checked against the release's SHA512-SUMS.txt.
+# The integration tests run against the local API mock in tools/sdk-mock (fake test credentials; no SplatterVault
+# server is ever called).
+#
+# Actions are pinned by commit SHA (the tag in the comment); update both together.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint and mock self-test (no Godot)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: node test/lint.mjs
+      - run: bash -n test/run.sh
+      - name: Mock self-test
+        run: node tools/sdk-mock/selftest.mjs
+
+  godot:
+    name: Godot ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: 4.2.x (oldest supported)
+            tags: '^4\.2(\.[0-9]+)*-stable$'
+          - name: 4.x (newest stable)
+            tags: '^4\.[0-9]+(\.[0-9]+)*-stable$'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Download Godot and verify its SHA-512
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGS: ${{ matrix.tags }}
+        run: |
+          set -euo pipefail
+          # The newest published (not draft, not pre-release) tag that matches, e.g. 4.2.2-stable.
+          version="$(gh api --paginate 'repos/godotengine/godot/releases?per_page=100' \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | { grep -E "$TAGS" || true; } | sed 's/-stable$//' | sort -V | tail -n 1)"
+          test -n "$version" || { echo "no Godot release matches $TAGS"; exit 1; }
+          tag="${version}-stable"
+          zip="Godot_v${tag}_linux.x86_64.zip"
+          dir="$RUNNER_TEMP/godot"
+          mkdir -p "$dir"
+          gh release download "$tag" --repo godotengine/godot --dir "$dir" --pattern "$zip" --pattern SHA512-SUMS.txt
+          cd "$dir"
+          awk -v f="$zip" '$2 == f || $2 == "*" f' SHA512-SUMS.txt > expected.sha512
+          test "$(wc -l < expected.sha512)" -eq 1 || { echo "SHA512-SUMS.txt has no single entry for $zip"; exit 1; }
+          sha512sum --check --strict expected.sha512
+          unzip -q "$zip"
+          bin="$dir/Godot_v${tag}_linux.x86_64"
+          chmod +x "$bin"
+          "$bin" --headless --version
+          echo "GODOT_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Start the API mock
+        run: |
+          node tools/sdk-mock/server.mjs --port 8787 --host 127.0.0.1 > "$RUNNER_TEMP/sdk-mock.log" 2>&1 &
+          node -e '
+            const health = "http://127.0.0.1:8787/__mock/health";
+            (async () => {
+              for (let i = 0; i < 100; i++) {
+                try { if ((await fetch(health)).ok) return; } catch {}
+                await new Promise((r) => setTimeout(r, 100));
+              }
+              console.error("the API mock did not start");
+              process.exit(1);
+            })();'
+      - name: Tests (parse check, harness self-test, unit, integration twice)
+        run: bash test/run.sh
+        env:
+          SV_MOCK_URL: http://127.0.0.1:8787
+          SV_MOCK_PRIVATE: "1"
+      - name: The mock's request log
+        if: failure()
+        run: cat "$RUNNER_TEMP/sdk-mock.log"
