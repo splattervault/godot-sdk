@@ -3,15 +3,36 @@
 All notable changes to the SplatterVault Godot add-on. Versions follow [Semantic Versioning](https://semver.org/);
 0.x releases are previews and may change their API.
 
-## Unreleased
+## 0.1.0 (preview) - 2026-12-08
 
-**Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 and 4.7.2 (headless, official Linux builds): 130 unit
-tests (23 new for Sign in with SplatterVault) and both integration runs against the vendored mock 0.3.0, which answers
-as the API's code does (the new flow approved, slowed down, declined, expired, cancelled, renewed, and restored in the
-second run), no script errors. Not yet run against a deployed API.
+First tagged release. **Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 (the floor) and 4.7.2 (headless,
+official Linux builds): 130 unit tests (23 of them for Sign in with SplatterVault), and both integration runs against
+the vendored API mock 0.3.0 (`tools/sdk-mock`), which answers as the API's code does (Sign in with SplatterVault
+approved, slowed down, declined, expired, cancelled, renewed, and restored in the second run), with no script errors;
+the demo project opens with the plugin and autoload enabled. Not yet run: a real Quest (Meta) or Steam sign-in,
+exported builds, and Sign in with SplatterVault against the deployed API.
 
 ### Added
 
+- `SplatterVault` autoload (registered by the editor plugin) with `configure(game_id, game_key, options)`.
+- Player sign-in: guest on the device (single-flight first launch, device secret saved and read back before use),
+  email code and password, Meta Quest (user id + user-proof nonce), Steam (Web API ticket hex), Xsolla, PlayFab,
+  Supabase and studio-issued tokens; `restore()` at start-up; automatic single-flight renewal (refresh token or
+  device secret) ahead of expiry and after `token_expired`; `reauthenticate` for platform sign-ins;
+  `signed_in`, `signed_out`, `sign_in_required` and `storage_failed` signals; sign out; erase.
+- The player's account: `get_me`, link and unlink providers, add, change and remove the email, change the password.
+- Player data: `get_mine`, `write` with `SplatterVaultDataOps` (`set_key`, `delete_key`, `inc`, `if_version`
+  conflicts with details), `get_game_data` and `get_public` with an ETag cache.
+- Store: ETag-cached catalog, holdings, history paging, purchases with the expected price, consume by instance or
+  SKU, Meta purchase sync; an Idempotency-Key per change reused on every resend, and a pending-change queue kept in
+  `user://` and finished by `resume_pending()` after a restart.
+- Typed results (`SplatterVaultResult`) and errors (`SplatterVaultError`: status, code, message, retry_after,
+  details).
+- Retries for safe requests only (network errors, 429, 502, 503, 504; Retry-After honoured; capped jittered
+  backoff), with an injectable transport and clock.
+- `user://` storage encrypted with `FileAccess.open_encrypted_with_pass` (obfuscation, not a keystore: see the README).
+- Demo scene, unit tests (fake API and clock), integration tests against the SplatterVault mock (two runs: restore
+  after a restart), `test/lint.mjs` and `test/API_CHECKLIST.md`.
 - **Sign in with SplatterVault** (the device flow): `SplatterVault.auth.sign_in_with_splattervault(on_code)` asks the
   API for a code (`POST /player-auth/splattervault/activation`), hands `{ user_code, verification_uri,
   verification_uri_complete, expires_in, expires_at, interval }` to `on_code` for the game to show, then polls
@@ -30,7 +51,7 @@ second run), no script errors. Not yet run against a deployed API.
   current player's renewals during the wait are kept. The device code stays in memory (never logged, stored or
   handed to the game). New constants `SplatterVaultAuth.SPLATTERVAULT`, `SplatterVaultError.CANCELLED`.
 
-### Changed
+### Changed (before release)
 
 - Refresh tokens are no longer email-only: a refresh answer keeps the method its token names (`amr`: `email` or
   `splattervault`), `restore()` restores either, and the stored refresh token's owner check with no session accepts
@@ -55,32 +76,6 @@ second run), no script errors. Not yet run against a deployed API.
   `--activation-ttl`; refresh families keep their method; it answers as the API's code does (a declined code says so first, `slow_down` also for an approved code and without moving the poll clock, an approval that can no longer sign in is declined, the code exchange wants exactly the redirect URI the code was made for), and a disconnect, an unlink of `splattervault` or an erase end what the account gave the player. It also gains the
   region areas (`GET /regions/areas`) and player areas (`POST /regions/player-areas`) of the other SDKs' copies. Its
   `studio-api.json` is the API's generated description (both player areas and the Sign in with SplatterVault routes).
-
-## 0.1.0 (preview) - unreleased
-
-**Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 (the floor) and 4.7.2 (headless, official Linux builds): 107 unit tests, and both integration runs against the vendored API mock (`tools/sdk-mock`), with no script errors; the demo project opens with the plugin and autoload enabled. Not yet run: a real Quest (Meta) or Steam sign-in, and exported builds.
-
-### Added
-
-- `SplatterVault` autoload (registered by the editor plugin) with `configure(game_id, game_key, options)`.
-- Player sign-in: guest on the device (single-flight first launch, device secret saved and read back before use),
-  email code and password, Meta Quest (user id + user-proof nonce), Steam (Web API ticket hex), Xsolla, PlayFab,
-  Supabase and studio-issued tokens; `restore()` at start-up; automatic single-flight renewal (refresh token or
-  device secret) ahead of expiry and after `token_expired`; `reauthenticate` for platform sign-ins;
-  `signed_in`, `signed_out`, `sign_in_required` and `storage_failed` signals; sign out; erase.
-- The player's account: `get_me`, link and unlink providers, add, change and remove the email, change the password.
-- Player data: `get_mine`, `write` with `SplatterVaultDataOps` (`set_key`, `delete_key`, `inc`, `if_version`
-  conflicts with details), `get_game_data` and `get_public` with an ETag cache.
-- Store: ETag-cached catalog, holdings, history paging, purchases with the expected price, consume by instance or
-  SKU, Meta purchase sync; an Idempotency-Key per change reused on every resend, and a pending-change queue kept in
-  `user://` and finished by `resume_pending()` after a restart.
-- Typed results (`SplatterVaultResult`) and errors (`SplatterVaultError`: status, code, message, retry_after,
-  details).
-- Retries for safe requests only (network errors, 429, 502, 503, 504; Retry-After honoured; capped jittered
-  backoff), with an injectable transport and clock.
-- `user://` storage encrypted with `FileAccess.open_encrypted_with_pass` (obfuscation, not a keystore: see the README).
-- Demo scene, unit tests (fake API and clock), integration tests against the SplatterVault mock (two runs: restore
-  after a restart), `test/lint.mjs` and `test/API_CHECKLIST.md`.
 
 ### Review fixes (before release)
 
