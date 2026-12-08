@@ -41,6 +41,8 @@ func _build_ui() -> void:
 	add_child(box)
 	var actions := [
 		["Sign in as guest", _on_guest],
+		["Sign in with SplatterVault", _on_splattervault],
+		["Cancel SplatterVault sign-in", _on_cancel_splattervault],
 		["Who am I", _on_me],
 		["Save a high score", _on_save],
 		["Load my data", _on_load],
@@ -65,6 +67,31 @@ func _on_guest() -> void:
 	var r = await SplatterVault.auth.sign_in_as_guest("Demo Player")
 	if not r.ok:
 		_fail("Guest sign-in", r)
+
+
+func _on_splattervault() -> void:
+	# The player enters the code on the SplatterVault website (phone or computer) and approves the game.
+	var r = await SplatterVault.auth.sign_in_with_splattervault(_show_code)
+	if r.ok:
+		return  # _on_signed_in says who
+	match r.error.code:
+		"access_denied":
+			_say("Sign-in declined on the website.")
+		"expired_token":
+			_say("The code expired: press \"Sign in with SplatterVault\" again.")
+		"cancelled", "superseded":
+			_say("SplatterVault sign-in stopped.")
+		_:
+			_fail("SplatterVault sign-in", r)
+
+
+func _show_code(info: Dictionary) -> void:
+	_say("Go to %s and enter %s (or open %s). The code works for %d minutes." % [info.verification_uri, info.user_code, info.verification_uri_complete, int(info.expires_in / 60)])
+
+
+func _on_cancel_splattervault() -> void:
+	if not SplatterVault.auth.cancel_splattervault_sign_in():
+		_say("No SplatterVault sign-in is waiting.")
 
 
 func _on_me() -> void:

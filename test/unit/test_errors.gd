@@ -18,6 +18,21 @@ func test_studio_error_body() -> void:
 	done()
 
 
+func test_slow_down_interval_is_read() -> void:
+	# Sign in with SplatterVault's slow_down names the new interval next to error and message (an older form: in
+	# details); every other answer has none.
+	var e = Pipeline.error_from_response(400, {}, JSON.stringify({"error": "slow_down", "message": "m", "interval": 15}), 0.0)
+	check_eq(e.interval, 15.0, "top-level interval")
+	e = Pipeline.error_from_response(400, {}, JSON.stringify({"error": "slow_down", "message": "m", "details": {"interval": 20}}), 0.0)
+	check_eq(e.interval, 20.0, "interval in details")
+	e = Pipeline.error_from_response(400, {}, JSON.stringify({"error": "slow_down", "message": "m", "interval": "soon"}), 0.0)
+	check_eq(e.interval, -1.0, "not a number: none")
+	e = Pipeline.error_from_response(400, {}, JSON.stringify({"error": "authorization_pending", "message": "m"}), 0.0)
+	check_eq(e.interval, -1.0, "none named")
+	check_eq(SVError.new(0, "x", "").interval, -1.0, "an SDK error has none")
+	done()
+
+
 func test_framework_error_body_has_no_code() -> void:
 	var body := JSON.stringify({"name": "NOT_FOUND", "message": "Resource \"/rest/x\" not found", "status": 404, "errors": []})
 	var e = Pipeline.error_from_response(404, {}, body, 0.0)

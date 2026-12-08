@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// SplatterVault studio API mock: the player-facing operations (Player sign-in, Player data, Store) of
-// the studio API description (studio-api.json), mounted under /rest, plus test controls under /__mock.
+// SplatterVault studio API mock: the player-facing operations (Player sign-in, Player data, Store) and the public
+// region areas (GET /regions/areas) of the studio API description (studio-api.json), mounted under /rest, plus test
+// controls under /__mock.
 // Dependency-free (Node 18+, ESM).
 //
 //   node server.mjs --port 8787 --host 127.0.0.1 [--token-ttl 300] [--token-leeway 30] [--refresh-ttl 2592000]
-//                   [--rate-limits] [--quiet]
+//                   [--activation-interval 5] [--activation-ttl 600] [--rate-limits] [--quiet]
 //
 // Behaviour mirrors the real API where the API reference leaves it open; see README.md for the list of operations,
 // the fixed (fake) test credentials, the controls and the known differences.
@@ -12,7 +13,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-export const MOCK_VERSION = "0.1.0";
+export const MOCK_VERSION = "0.2.2";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fixed test fixtures
@@ -29,8 +30,22 @@ export const TEST = Object.freeze({
   supabaseAppId: "mockprojectref",
   metaNonce: "test-nonce",
   steamTicket: "deadbeef",
-  platformToken: "test-token"
+  platformToken: "test-token",
+  // Sign in with SplatterVault: the website account /__mock/activation/approve and /__mock/authorize use by default.
+  svAccountId: "sv-user-1",
+  verificationUri: "https://splattervault.com/activate"
 });
+// Sign in with SplatterVault, as the API's svSignInRules.ts: the letters of a user code (no vowels, no look-alikes),
+// shown XXXX-XXXX; the device and authorization code formats; the PKCE verifier; slow_down's step and its cap.
+const USER_CODE_ALPHABET = "BCDFGHJKLMNPQRSTVWXZ";
+const DEVICE_CODE_RE = /^svdc1_[A-Za-z0-9_-]{43}$/;
+const AUTH_CODE_RE = /^svac1_[A-Za-z0-9_-]{43}$/;
+const CODE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
+const CODE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const SLOW_DOWN_STEP_SECONDS = 5;
+const MAX_POLL_INTERVAL_SECONDS = 600;
+const AUTH_CODE_TTL_MS = 60 * 1000;
+const MAX_STATE_LENGTH = 512;
 
 const SEED_CURRENCIES = [
   { code: "COINS", name: "Coins", cap: 1000000, archived: false },
@@ -57,6 +72,17 @@ const SEED_ITEMS = [
     tags: ["studio-only"], custom: null, playerPurchasable: false, playerConsumable: false }
 ];
 const STARTING_BALANCES = [{ currency: "COINS", amount: 1000 }];
+// GET /regions/areas: the API's areas (DigitalOcean regions; a pool's list is the same), and what the test game adds.
+const REGION_AREAS = [
+  { id: "us-east", label: "US East", regions: ["NYC3", "NYC1", "TOR1", "ATL1"] },
+  { id: "us-central", label: "US Central", regions: ["MKC1"] },
+  { id: "us-west", label: "US West", regions: ["SFO3", "SFO2"] },
+  { id: "europe", label: "Europe", regions: ["FRA1", "AMS3", "LON1"] },
+  { id: "southeast-asia", label: "Southeast Asia", regions: ["SGP1"] },
+  { id: "south-asia", label: "South Asia", regions: ["BLR1"] },
+  { id: "oceania", label: "Oceania", regions: ["SYD1"] }
+];
+const TEST_GAME_AREA_REGIONS = { "us-east": ["VMIA"] };
 const SEED_GAME_DATA = [
   ["motd", "Welcome to the SplatterVault mock!"],
   ["config", { maxPlayers: 8, mode: "ffa" }],
@@ -77,10 +103,11 @@ const CODE_STATUS = {
   bad_request: 400, weak_password: 400, key_invalid: 400, value_invalid: 400, idempotency_required: 400,
   unauthorized: 401, token_invalid: 401, token_expired: 401, player_deleted: 401, proof_invalid: 401,
   proof_replayed: 401, invalid_credentials: 401, code_invalid: 401, refresh_invalid: 401,
-  banned: 403, forbidden: 403, not_entitled: 403, publisher_banned: 403, family_sharing_refused: 403,
+  banned: 403, forbidden: 403, not_entitled: 403, publisher_banned: 403, family_sharing_refused: 403, sign_in_paused: 403,
   reauth_required: 403, purchases_disabled: 403, consume_disabled: 403,
   not_found: 404, game_not_found: 404, provider_not_enabled: 404, player_data_not_enabled: 404, store_not_enabled: 404,
   item_not_found: 404, currency_not_found: 404, instance_not_found: 404,
+  authorization_pending: 400, slow_down: 400, access_denied: 400, expired_token: 400, invalid_grant: 400,
   identity_in_use: 409, provider_already_linked: 409, last_identity: 409, version_conflict: 409, out_of_range: 409,
   idempotency_conflict: 409, insufficient_funds: 409, insufficient_items: 409, currency_cap: 409, already_owned: 409,
   inventory_full: 409, price_changed: 409, meta_not_linked: 409,
@@ -110,6 +137,12 @@ const MESSAGES = {
   invalid_credentials: "The email or password is not right.",
   code_invalid: "That code is not right, or it has expired. Ask for a new one.",
   refresh_invalid: "This sign-in has ended. Sign in again.",
+  sign_in_paused: "Sign in with SplatterVault is paused for this game. Try again later.",
+  authorization_pending: "The player has not approved the sign-in yet. Poll again after the interval.",
+  slow_down: "Polling too fast. Wait the new interval before polling again.",
+  access_denied: "The player declined this sign-in.",
+  expired_token: "This sign-in code has expired or was already used. Start a new sign-in.",
+  invalid_grant: "This sign-in code is not valid. Start a new sign-in.",
   weak_password: "The password must be 8 to 72 bytes long and must not be the email address.",
   reauth_required: "Confirm it is you: send your current password, or sign in again first.",
   email_unavailable: "Email is not available right now.",
@@ -144,15 +177,16 @@ const MESSAGES = {
 };
 
 class ApiError extends Error {
-  constructor(code, message, details, headers) {
+  constructor(code, message, details, headers, extra) {
     super(message ?? MESSAGES[code] ?? code);
     this.code = code;
     this.status = CODE_STATUS[code] ?? 400;
     this.details = details;
     this.headers = headers;
+    this.extra = extra; // top-level fields beside error and message (slow_down's interval)
   }
 }
-const fail = (code, message, details, headers) => { throw new ApiError(code, message, details, headers); };
+const fail = (code, message, details, headers, extra) => { throw new ApiError(code, message, details, headers, extra); };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Small helpers
@@ -197,7 +231,7 @@ function etagMatches(ifNoneMatch, etag) {
 
 function redactBody(body) {
   const SECRET = new Set(["refreshToken", "deviceSecret", "password", "currentPassword", "newPassword", "token",
-    "ticket", "sessionTicket", "nonce", "code", "oldCode"]);
+    "ticket", "sessionTicket", "nonce", "code", "oldCode", "deviceCode", "userCode", "codeVerifier", "state"]);
   const walk = (v) => {
     if (Array.isArray(v)) return v.map(walk);
     if (v && typeof v === "object") {
@@ -222,6 +256,10 @@ export function createMock(options = {}) {
     refreshTtl: options.refreshTtl ?? 30 * 24 * 3600,
     refreshMaxAge: options.refreshMaxAge ?? 90 * 24 * 3600,
     refreshGrace: options.refreshGrace ?? 30,
+    // Sign in with SplatterVault: the poll interval and the code's lifetime (seconds) new activations get. Tests use a
+    // short interval (0 never answers slow_down); both can also be changed with POST /__mock/config.
+    activationInterval: options.activationInterval ?? 5,
+    activationTtl: options.activationTtl ?? 600,
     rateLimits: options.rateLimits ?? false,
     quiet: options.quiet ?? true
   };
@@ -240,13 +278,17 @@ export function createMock(options = {}) {
     const s = {
       cfg: { playerSignIn: true, signUp: true, store: true, playerData: true, playerPurchases: true, playerConsume: true,
         providers: { email: true, emailCode: true, emailPassword: true, device: true, meta: true, steam: true, xsolla: true,
-          playfab: true, supabase: true }, emailAvailable: true, gameActive: true },
+          playfab: true, supabase: true, splattervault: true }, emailAvailable: true, gameActive: true,
+        activationInterval: opt.activationInterval, activationTtl: opt.activationTtl },
       players: new Map(), identities: new Map(), emails: new Map(), devices: new Map(),
       codes: new Map(), sentEmails: [], refresh: new Map(), families: new Map(),
       issuedJtis: new Set(), expiredJtis: new Set(), usedNonces: new Set(),
       gameData: new Map(), gameCounter: 0,
       currencies: clone(SEED_CURRENCIES), items: clone(SEED_ITEMS),
       metaPurchases: new Map(), metaClaimed: new Set(),
+      // Sign in with SplatterVault: activations by device code, authorization codes, and the website accounts that
+      // connected the game (accountId -> { subject, playerId, revoked }: the API's grant and pairwise subject).
+      activations: new Map(), authCodes: new Map(), svAccounts: new Map(),
       faults: [], faultSeq: 0, requests: [], requestSeq: 0, rate: new Map()
     };
     for (const [k, v] of SEED_GAME_DATA) s.gameData.set(k, { value: v, version: ++s.gameCounter, updatedAt: iso(now()) });
@@ -313,10 +355,10 @@ export function createMock(options = {}) {
     return { player, claims };
   }
 
-  function newRefresh(player, family) {
+  function newRefresh(player, family, amr = "email") {
     const t = now();
     let fam = family ? state.families.get(family) : null;
-    if (!fam) { fam = { id: crypto.randomUUID(), playerId: player.id, startedAt: t, revoked: false }; state.families.set(fam.id, fam); }
+    if (!fam) { fam = { id: crypto.randomUUID(), playerId: player.id, startedAt: t, revoked: false, amr }; state.families.set(fam.id, fam); }
     const expiresAt = Math.min(t + opt.refreshTtl * 1000, fam.startedAt + opt.refreshMaxAge * 1000);
     const rec = { token: randomToken("svpr1_"), family: fam.id, playerId: player.id, createdAt: t, expiresAt,
       rotatedAt: null, child: null, revokedAt: null, graceRevokedAt: null };
@@ -380,7 +422,7 @@ export function createMock(options = {}) {
     const t = issueToken(p, provider, app);
     const out = { token: t.token, expiresAt: t.expiresAt,
       player: { id: p.id, displayName: p.displayName, createdAt: p.createdAt, newPlayer }, identities: identitiesOut(p) };
-    if (refresh) Object.assign(out, newRefresh(p, family));
+    if (refresh) Object.assign(out, newRefresh(p, family, provider));
     return out;
   }
   const profile = (p) => ({ player: { id: p.id, displayName: p.displayName, createdAt: p.createdAt, lastSignedInAt: p.lastSignedInAt },
@@ -388,6 +430,9 @@ export function createMock(options = {}) {
 
   function erasePlayer(p) {
     for (const idn of [...p.identities]) removeIdentity(p, idn.provider);
+    // The API's "splattervault" erase hook: what any SplatterVault account gave the player ends (an account that comes
+    // back after the erase gets a new player).
+    endSplatterVaultAccess(p);
     p.erased = true;
     p.displayName = null;
     p.data = { player: new Map(), readonly: new Map(), internal: new Map() };
@@ -503,6 +548,83 @@ export function createMock(options = {}) {
     if (!rec || rec.expiresAt < now() || rec.attempts >= 5) fail("code_invalid");
     if (rec.code !== c) { rec.attempts++; fail("code_invalid"); }
     if (consume) state.codes.delete(key);
+  }
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Sign in with SplatterVault (the website's side is simulated by /__mock/activation/* and /__mock/authorize)
+  // -------------------------------------------------------------------------------------------------------------
+  function newUserCode() {
+    for (;;) {
+      let letters = "";
+      for (let i = 0; i < 8; i++) letters += USER_CODE_ALPHABET[crypto.randomInt(USER_CODE_ALPHABET.length)];
+      const code = letters.slice(0, 4) + "-" + letters.slice(4);
+      if (![...state.activations.values()].some((a) => a.status === "pending" && a.userCode === code)) return code;
+    }
+  }
+  // As the website reads it: case-insensitive, dashes and spaces ignored.
+  const normalizeUserCode = (v) => (typeof v === "string" ? v.toUpperCase().replace(/[\s-]/g, "") : "");
+  function pendingActivation(userCode) {
+    const want = normalizeUserCode(userCode);
+    const a = [...state.activations.values()].find((x) => x.status === "pending" && x.expiresAt > now() && normalizeUserCode(x.userCode) === want);
+    if (!want || !a) fail("not_found", "No pending sign-in with that userCode.");
+    return a;
+  }
+  const accountIdOf = (b) => (typeof b?.accountId === "string" && b.accountId ? b.accountId : TEST.svAccountId);
+  /**
+   * The website's approval (the API's approveWithin): the account's pairwise subject in the studio, found again while
+   * a live player still holds it, else a new one (so after an unlink or an erase the account gets a new player); that
+   * player, made if needed; the account's connection (grant) active and pointing at it. The display name is shared
+   * with shareDisplayName true, or when a displayName is given and shareDisplayName is left out.
+   */
+  function connectAccount(b) {
+    const accountId = accountIdOf(b);
+    const share = b.shareDisplayName !== undefined ? b.shareDisplayName === true : typeof b.displayName === "string";
+    const name = share ? cleanDisplayName(b.displayName) : null;
+    let acc = state.svAccounts.get(accountId);
+    let p = acc ? state.players.get(acc.playerId) : null;
+    let newPlayer = false;
+    if (!acc || !p || p.erased || !p.identities.some((x) => x.provider === "splattervault" && x.subject === acc.subject)) {
+      p = createPlayer(name);
+      acc = { accountId, subject: "svu_" + crypto.randomUUID(), playerId: p.id, revoked: false };
+      state.svAccounts.set(accountId, acc);
+      addIdentity(p, "splattervault", acc.subject);
+      newPlayer = true;
+    } else if (name) {
+      p.displayName = name;
+    }
+    acc.revoked = false;
+    return { acc, p, newPlayer };
+  }
+  /**
+   * A SplatterVault sign-in of this player may go on (the API's liveAccess / refresh checks): the player is live, holds
+   * its splattervault identity, and an account's active connection points at it with that subject.
+   */
+  function svLinkHolds(p) {
+    if (!p || p.erased) return false;
+    const idn = p.identities.find((x) => x.provider === "splattervault");
+    return !!idn && [...state.svAccounts.values()].some((a) => a.playerId === p.id && !a.revoked && a.subject === idn.subject);
+  }
+  /**
+   * The API's endSplatterVaultAccess (an unlink of splattervault, an erase): every connection pointing at the player
+   * revoked, its splattervault refresh families revoked, its unspent codes spent, its approved but uncollected device
+   * sign-ins denied.
+   */
+  function endSplatterVaultAccess(p) {
+    for (const acc of state.svAccounts.values()) if (acc.playerId === p.id) acc.revoked = true;
+    for (const fam of state.families.values()) if (fam.playerId === p.id && fam.amr === "splattervault") fam.revoked = true;
+    for (const c of state.authCodes.values()) if (c.playerId === p.id && c.usedAt === null) c.usedAt = now();
+    for (const a of state.activations.values()) if (a.playerId === p.id && a.status === "approved") a.status = "denied";
+  }
+  /**
+   * The website's redirect back to the game (the API's buildRedirect): the redirect URI with the parameters
+   * URL-encoded after any query it already has.
+   */
+  function buildRedirect(redirectUri, params) {
+    const target = new URL(redirectUri);
+    const extra = new URLSearchParams(params).toString();
+    const existing = target.search.length > 1 ? target.search.slice(1) : "";
+    target.search = existing ? existing + "&" + extra : extra;
+    return target.href;
   }
 
   // -------------------------------------------------------------------------------------------------------------
@@ -838,7 +960,15 @@ export function createMock(options = {}) {
     if (rec.expiresAt < now()) fail("refresh_invalid");
     if (!p || p.erased) fail("refresh_invalid");
     if (!state.cfg.gameActive) fail("refresh_invalid", "This game is not available. Sign in again.");
-    if (!state.cfg.providers.email) fail("refresh_invalid", "Email sign-in is off for this game.");
+    // The family's own method decides (as the API: the token's amr is the family's).
+    const amr = fam.amr ?? "email";
+    if (amr === "splattervault") {
+      // The account's connection gone or the identity unlinked ends the whole sign-in (checked first, as the API).
+      if (!svLinkHolds(p)) { revokeFamily(rec.family); fail("refresh_invalid"); }
+      // Then the provider switched off pauses renewals: 403 sign_in_paused, nothing rotated or ended (the same refresh
+      // token works again once it is switched back on).
+      if (!state.cfg.providers.splattervault) fail("sign_in_paused");
+    } else if (!state.cfg.providers.email) fail("refresh_invalid", "Email sign-in is off for this game.");
     if (rec.rotatedAt !== null) {
       const child = rec.child ? state.refresh.get(rec.child) : null;
       const withinGrace = now() - rec.rotatedAt <= opt.refreshGrace * 1000;
@@ -847,7 +977,7 @@ export function createMock(options = {}) {
     } else {
       rec.rotatedAt = now();
     }
-    const answer = signInAnswer(p, "email", { refresh: true, family: rec.family, touch: false });
+    const answer = signInAnswer(p, amr, { refresh: true, family: rec.family, touch: false });
     rec.child = answer.refreshToken;
     return { status: 200, body: answer };
   });
@@ -879,6 +1009,81 @@ export function createMock(options = {}) {
       return { status: 200, body: signInAnswer(p, provider, { newPlayer: isNew, app }) };
     });
   }
+
+  // ---- Sign in with SplatterVault: the device flow, and the browser redirect's code exchange ----------------------
+  // The checks run in the API's order (PlayerAuthController + SplatterVaultSignInService).
+  const requireSv = () => { if (!state.cfg.providers.splattervault) fail("provider_not_enabled"); };
+
+  route("POST", "/rest/player-auth/splattervault/activation", (ctx) => {
+    resolveGame(ctx.body);
+    requireSv();
+    const t = now();
+    // At most 20 pending codes per network (here: per address), with --rate-limits.
+    if (opt.rateLimits && [...state.activations.values()].filter((a) => a.ip === ctx.ip && a.status === "pending" && a.expiresAt > t).length >= 20) {
+      fail("rate_limited");
+    }
+    const a = { deviceCode: randomToken("svdc1_"), userCode: newUserCode(), createdAt: t, expiresAt: t + state.cfg.activationTtl * 1000,
+      interval: state.cfg.activationInterval, lastPolledAt: null, status: "pending", accountId: null, playerId: null, newPlayer: false, ip: ctx.ip };
+    state.activations.set(a.deviceCode, a);
+    return { status: 200, body: { deviceCode: a.deviceCode, userCode: a.userCode, verificationUri: TEST.verificationUri,
+      verificationUriComplete: TEST.verificationUri + "?code=" + a.userCode, expiresIn: state.cfg.activationTtl, interval: a.interval } };
+  });
+
+  route("POST", "/rest/player-auth/splattervault/activation/poll", (ctx) => {
+    limit("svpoll:" + ctx.ip, 300, 60000); // its own bucket, before anything else: a game polls by design
+    const b = ctx.body;
+    resolveGame(b);
+    if (typeof b.deviceCode !== "string") fail("bad_request", "Send deviceCode: the device code POST /player-auth/splattervault/activation answered.");
+    requireSv();
+    const t = now();
+    const a = DEVICE_CODE_RE.test(b.deviceCode) ? state.activations.get(b.deviceCode) : undefined;
+    // Malformed, unknown, used (and in the API another game's): one answer, on purpose. A declined code says so even
+    // after it expired.
+    if (!a || a.status === "consumed") fail("expired_token");
+    if (a.status === "denied") fail("access_denied");
+    if (a.expiresAt <= t) fail("expired_token");
+    // Sooner than the interval after the previous ACCEPTED poll (the first poll never is), approved or not: the interval
+    // grows by 5 s (at most 600) and this poll does not move the clock. The answer is { error, message, interval }.
+    if (a.lastPolledAt !== null && t - a.lastPolledAt < a.interval * 1000) {
+      a.interval = Math.min(a.interval + SLOW_DOWN_STEP_SECONDS, MAX_POLL_INTERVAL_SECONDS);
+      fail("slow_down", undefined, undefined, undefined, { interval: a.interval });
+    }
+    a.lastPolledAt = t;
+    if (a.status === "pending") fail("authorization_pending");
+    // Approved: the sign-in, once (a lost answer cannot be fetched again). A player that can no longer sign in this way
+    // (the connection revoked, the identity unlinked, the player erased) ends the activation declined.
+    const p = state.players.get(a.playerId);
+    if (!svLinkHolds(p)) { a.status = "denied"; fail("access_denied"); }
+    a.status = "consumed";
+    return { status: 200, body: signInAnswer(p, "splattervault", { newPlayer: a.newPlayer, refresh: true }) };
+  });
+
+  route("POST", "/rest/player-auth/splattervault/token", (ctx) => {
+    const b = ctx.body;
+    resolveGame(b);
+    if (typeof b.code !== "string" || typeof b.codeVerifier !== "string" || typeof b.redirectUri !== "string") {
+      fail("bad_request", "Send code, codeVerifier and redirectUri, each a string.");
+    }
+    if (!CODE_VERIFIER_RE.test(b.codeVerifier)) fail("bad_request", "codeVerifier must be 43 to 128 characters of A-Z, a-z, 0-9, -, ., _ and ~.");
+    requireSv();
+    const c = AUTH_CODE_RE.test(b.code) ? state.authCodes.get(b.code) : undefined;
+    const t = now();
+    if (!c) fail("invalid_grant");
+    if (c.usedAt !== null) {
+      // A spent code presented again: the sign-in issued from it ends too (RFC 9700).
+      if (c.family) revokeFamily(c.family);
+      fail("invalid_grant");
+    }
+    if (c.expiresAt <= t) fail("invalid_grant");
+    c.usedAt = t; // spent by this try, whatever its outcome
+    // The redirect URI must be exactly the one the code was approved for (a loopback port included).
+    if (c.redirectUri !== b.redirectUri || sha(b.codeVerifier).toString("base64url") !== c.codeChallenge) fail("invalid_grant");
+    const p = state.players.get(c.playerId);
+    if (!svLinkHolds(p)) fail("invalid_grant");
+    const answer = signInAnswer(p, "splattervault", { newPlayer: c.newPlayer, refresh: true });
+    c.family = state.refresh.get(answer.refreshToken).family;
+    return { status: 200, body: answer };
+  });
 
   route("GET", "/rest/player-auth/me", (ctx) => ({ status: 200, body: profile(ctx.auth.player) }), { auth: true });
 
@@ -1019,12 +1224,15 @@ export function createMock(options = {}) {
     const p = ctx.auth.player;
     const provider = ctx.params.provider;
     if (provider === "email") return { status: 200, body: removeEmail(p, ctx.body === undefined ? {} : requireBodyObject(ctx.body)) };
-    if (!["xsolla", "meta", "steam", "playfab", "supabase", "device"].includes(provider)) {
-      fail("bad_request", "provider must be xsolla, meta, steam, playfab, supabase, email or device.");
+    if (!["xsolla", "meta", "steam", "playfab", "supabase", "splattervault", "device"].includes(provider)) {
+      fail("bad_request", "provider must be xsolla, meta, steam, playfab, supabase, splattervault, email or device.");
     }
     if (!p.identities.some((x) => x.provider === provider)) return { status: 200, body: profile(p) };
     if (p.identities.length <= 1) fail("last_identity");
     removeIdentity(p, provider);
+    // As the API: unlinking splattervault ends what the SplatterVault account gave the player (the next approval of
+    // that account makes a new player).
+    if (provider === "splattervault") endSplatterVaultAccess(p);
     return { status: 200, body: profile(p) };
   }, { auth: true });
 
@@ -1070,6 +1278,29 @@ export function createMock(options = {}) {
     const keys = parseKeys(ctx.query.get("keys"));
     return { status: 200, headers: { ETag: gameDataEtag(keys), "Cache-Control": "public, max-age=30" },
       body: { data: storeOut(state.gameData, keys, false) } };
+  });
+
+  // ---- Regions (public) ------------------------------------------------------------------------------------------
+  // GET /regions/areas: the areas a session's region (for=pools: a pool's) may name. The test game, named by gameKey
+  // (its key or id), adds its Vultr city VMIA to us-east, but only when the request carries an X-API-Key (games are
+  // private by default; the mock checks no key). Refusals are the platform's shape ({ name, message }).
+  route("GET", "/rest/regions/areas", (ctx) => {
+    if (opt.rateLimits) {
+      const t = now();
+      let r = state.rate.get("areas:" + ctx.ip);
+      if (!r || t >= r.resetAt) { r = { count: 0, resetAt: t + 60000 }; state.rate.set("areas:" + ctx.ip, r); }
+      if (++r.count > 120) {
+        return { status: 429, body: { success: false, error: "Too many requests. Please try again later." },
+          headers: { "X-RateLimit-Limit": "120", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(Math.ceil(r.resetAt / 1000)) } };
+      }
+    }
+    const use = (ctx.query.get("for") ?? "").trim().toLowerCase() || "sessions";
+    if (use !== "sessions" && use !== "pools") return { status: 400, body: { name: "BAD_REQUEST", message: 'for must be "sessions" or "pools"', status: 400 } };
+    const g = (ctx.query.get("gameKey") ?? "").trim();
+    const ownGame = use === "sessions" && ctx.headers["x-api-key"] !== undefined && state.cfg.gameActive &&
+      (g === TEST.gameKey || g === String(TEST.gameId));
+    const areas = REGION_AREAS.map((a) => ({ id: a.id, label: a.label, regions: [...a.regions, ...(ownGame ? TEST_GAME_AREA_REGIONS[a.id] ?? [] : [])] }));
+    return { status: 200, headers: { "Cache-Control": "private, max-age=300" }, body: { areas } };
   });
 
   // ---- Store -----------------------------------------------------------------------------------------------------
@@ -1235,6 +1466,7 @@ export function createMock(options = {}) {
 
   control("GET", "/__mock/health", () => ({ ok: true, version: MOCK_VERSION, baseUrl: "/rest", gameId: TEST.gameId, gameKey: TEST.gameKey,
     tokenTtl: opt.tokenTtl, tokenLeeway: opt.tokenLeeway, refreshTtl: opt.refreshTtl, rateLimits: opt.rateLimits,
+    activationInterval: state.cfg.activationInterval, activationTtl: state.cfg.activationTtl,
     players: state.players.size, faults: state.faults.length, uptimeSeconds: Math.round(process.uptime()) }));
   control("POST", "/__mock/reset", () => {
     // Sequence numbers stay monotonic across resets, so a client polling /__mock/requests?since=N never re-reads.
@@ -1280,11 +1512,84 @@ export function createMock(options = {}) {
     balances: Object.fromEntries(p.balances), items: p.items.length, txns: p.txns.length })) }));
   control("POST", "/__mock/config", (b) => {
     if (!isObj(b)) fail("bad_request", "Send a JSON object.");
+    // Sign in with SplatterVault, for activations started from now on (whole seconds).
+    if (b.activationInterval !== undefined && !(isSafeInt(b.activationInterval) && b.activationInterval >= 0 && b.activationInterval <= 3600)) {
+      fail("bad_request", "activationInterval must be a whole number of seconds from 0 to 3600.");
+    }
+    if (b.activationTtl !== undefined && !(isSafeInt(b.activationTtl) && b.activationTtl >= 1 && b.activationTtl <= 86400)) {
+      fail("bad_request", "activationTtl must be a whole number of seconds from 1 to 86400.");
+    }
+    if (b.activationInterval !== undefined) state.cfg.activationInterval = b.activationInterval;
+    if (b.activationTtl !== undefined) state.cfg.activationTtl = b.activationTtl;
     for (const k of ["playerSignIn", "signUp", "store", "playerData", "playerPurchases", "playerConsume", "emailAvailable", "gameActive"]) {
       if (typeof b[k] === "boolean") state.cfg[k] = b[k];
     }
     if (isObj(b.providers)) for (const [k, v] of Object.entries(b.providers)) if (k in state.cfg.providers && typeof v === "boolean") state.cfg.providers[k] = v;
     return { ok: true, config: state.cfg };
+  });
+  // Sign in with SplatterVault: what the player does on the website. Device codes are never listed or answered.
+  control("GET", "/__mock/activation", () => ({ activations: [...state.activations.values()].map((a) => ({ userCode: a.userCode, status: a.status,
+    expiresAt: iso(a.expiresAt), interval: a.interval, lastPolledAt: a.lastPolledAt === null ? null : iso(a.lastPolledAt),
+    accountId: a.accountId, playerId: a.playerId })) }));
+  control("POST", "/__mock/activation/approve", (b) => {
+    const a = pendingActivation(b?.userCode);
+    const { acc, p, newPlayer } = connectAccount(b ?? {});
+    Object.assign(a, { status: "approved", accountId: acc.accountId, playerId: p.id, newPlayer, decidedAt: now() });
+    return { ok: true, userCode: a.userCode, status: a.status, accountId: acc.accountId, playerId: p.id, newPlayer };
+  });
+  control("POST", "/__mock/activation/deny", (b) => {
+    const a = pendingActivation(b?.userCode);
+    Object.assign(a, { status: "denied", decidedAt: now() });
+    return { ok: true, userCode: a.userCode, status: a.status };
+  });
+  control("POST", "/__mock/activation/expire", (b) => {
+    // One code ({userCode}: 404 when no such code), or {} for every code not yet answered.
+    const want = b?.userCode === undefined ? null : normalizeUserCode(b.userCode);
+    let expired = 0;
+    for (const a of state.activations.values()) {
+      if (a.status === "consumed" || (want !== null && normalizeUserCode(a.userCode) !== want)) continue;
+      a.expiresAt = 0;
+      expired++;
+    }
+    if (want !== null && expired === 0) fail("not_found", "No sign-in with that userCode (or it was already answered).");
+    return { ok: true, expired };
+  });
+  control("POST", "/__mock/authorize", (b) => {
+    // What the website's /authorize decision does: the redirect back to the game (the API's buildRedirect), with a
+    // code (60 s, once) for POST /player-auth/splattervault/token, then state (when sent) and iss. Any absolute
+    // redirect URI is taken (the website takes only the ones the game registered).
+    let parsed = null;
+    try { parsed = typeof b?.redirectUri === "string" && b.redirectUri ? new URL(b.redirectUri) : null; } catch { parsed = null; }
+    if (!isObj(b) || !parsed || typeof b.codeChallenge !== "string" || !CODE_CHALLENGE_RE.test(b.codeChallenge)) {
+      fail("bad_request", "Send { redirectUri (absolute), codeChallenge (S256: 43 base64url characters), state?, approve?, accountId?, displayName?, shareDisplayName? }.");
+    }
+    if (b.codeChallengeMethod !== undefined && b.codeChallengeMethod !== "S256") fail("bad_request", "codeChallengeMethod must be S256.");
+    if (b.state !== undefined && (typeof b.state !== "string" || b.state.length > MAX_STATE_LENGTH)) {
+      fail("bad_request", `state must be a string of at most ${MAX_STATE_LENGTH} characters.`);
+    }
+    const tail = [...(typeof b.state === "string" ? [["state", b.state]] : []), ["iss", "https://splattervault.com"]];
+    if (b.approve === false) return { ok: true, redirectTo: buildRedirect(b.redirectUri, [["error", "access_denied"], ...tail]) };
+    const { acc, p, newPlayer } = connectAccount(b);
+    const code = randomToken("svac1_");
+    state.authCodes.set(code, { redirectUri: b.redirectUri, codeChallenge: b.codeChallenge, accountId: acc.accountId, playerId: p.id,
+      newPlayer, expiresAt: now() + AUTH_CODE_TTL_MS, usedAt: null, family: null });
+    return { ok: true, code, accountId: acc.accountId, playerId: p.id, newPlayer, redirectTo: buildRedirect(b.redirectUri, [["code", code], ...tail]) };
+  });
+  control("POST", "/__mock/splattervault/disconnect", (b) => {
+    // The player disconnected the game in their SplatterVault account (the API's revokeConnection): the connection
+    // revoked, the player's SplatterVault refresh tokens end (refresh_invalid), the account's unspent codes are spent
+    // and its approved but uncollected device sign-ins declined (access_denied). The identity stays: connecting again
+    // gives the same player. {accountId?} (default sv-user-1), or {playerId}.
+    let acc;
+    if (typeof b?.playerId === "string" && b.playerId) acc = [...state.svAccounts.values()].find((x) => x.playerId === b.playerId && !x.revoked);
+    else acc = state.svAccounts.get(accountIdOf(b));
+    if (!acc || acc.revoked) fail("not_found", "That account has no active connection to the game.");
+    acc.revoked = true;
+    let families = 0;
+    for (const fam of state.families.values()) if (fam.playerId === acc.playerId && fam.amr === "splattervault" && !fam.revoked) { fam.revoked = true; families++; }
+    for (const c of state.authCodes.values()) if (c.accountId === acc.accountId && c.usedAt === null) c.usedAt = now();
+    for (const a of state.activations.values()) if (a.accountId === acc.accountId && a.status === "approved") a.status = "denied";
+    return { ok: true, accountId: acc.accountId, playerId: acc.playerId, families };
   });
   control("POST", "/__mock/grant", (b) => {
     const p = findPlayer(b?.playerId);
@@ -1382,7 +1687,7 @@ export function createMock(options = {}) {
 
   const errorOut = (e) => {
     if (e instanceof ApiError) {
-      const body = { error: e.code, message: e.message };
+      const body = { error: e.code, message: e.message, ...(e.extra ?? {}) };
       if (e.details !== undefined) body.details = e.details;
       const headers = { ...(e.headers ?? {}) };
       if (e.status === 429 && !headers["Retry-After"]) headers["Retry-After"] = "60";
@@ -1531,6 +1836,7 @@ if (isMain) {
   const m = await startMock({
     port: num(a.port, 8787), host: a.host ?? "127.0.0.1",
     tokenTtl: num(a["token-ttl"], 300), tokenLeeway: num(a["token-leeway"], 30), refreshTtl: num(a["refresh-ttl"], 30 * 24 * 3600),
+    activationInterval: num(a["activation-interval"], 5), activationTtl: num(a["activation-ttl"], 600),
     rateLimits: a["rate-limits"] === true || a["rate-limits"] === "true", quiet: a.quiet === true
   });
   console.log(`[mock] SplatterVault studio API mock ${MOCK_VERSION} listening on http://${m.host}:${m.port}/rest ` +

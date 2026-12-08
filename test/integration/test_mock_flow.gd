@@ -7,6 +7,11 @@ const MockApi = preload("mock_api.gd")
 const SpyTransport = preload("spy_transport.gd")
 const STORAGE_DIR := "user://sv-integration"
 const MARKER := "user://sv-integration-expected.json"
+## The SplatterVault sign-in's own storage and marker (restored by test_mock_restart.gd).
+const SV_STORAGE_DIR := "user://sv-integration-splattervault"
+const SV_MARKER := "user://sv-integration-splattervault-expected.json"
+const SV_START := "POST /player-auth/splattervault/activation"
+const SV_POLL := "POST /player-auth/splattervault/activation/poll"
 
 var _mock = null
 
@@ -226,6 +231,132 @@ func test_full_flow() -> void:
 		marker.store_string(JSON.stringify({"player_id": guest_id, "method": "email"}))
 		marker.close()
 	print("        integration: %d requests; now run again with --restart" % spy.sent.size())
+	done()
+
+
+## Sign in with SplatterVault (the device flow), the website's decisions made through the mock's controls from inside
+## on_code: approve, slow_down, deny, expiry, cancel (from on_code and while waiting), renewal by refresh token, and a
+## sign-in left stored for the second run (restored there). Runs after test_full_flow, with its own storage.
+func test_sign_in_with_splattervault() -> void:
+	_mock = MockApi.new(tree.root)
+	if not check(await _mock.healthy(), "the mock answers at %s (start it first: see test/run.sh)" % _mock.root_url):
+		return
+	if _mock.private_mock:
+		# One-second polls (the API asks for 5 s) keep the run short.
+		await _mock.control("POST", "/__mock/config", {"activationInterval": 1})
+	FileStorage.new(SV_STORAGE_DIR).clear_all()
+	var spy := SpyTransport.new(tree.root, _mock.base_url)
+	var options := _options(spy)
+	options["storage"] = FileStorage.new(SV_STORAGE_DIR)
+	var c = make_client(options, _mock.game_id)
+	var account := "godot-it-%d" % (randi() % 1000000000)
+
+	# ── approved on the website (from inside on_code, as a player would while the code shows) ─────────────
+	var codes := []
+	var mark := spy.mark()
+	var r: SVResult = await c.auth.sign_in_with_splattervault(func(info):
+		codes.append(info)
+		await _mock.control("POST", "/__mock/activation/approve", {"userCode": info["user_code"], "accountId": account, "displayName": "Godot SV"}))
+	if not check_ok(r, "sign in with SplatterVault"):
+		return
+	check_eq(r.data["method"], "splattervault", "method")
+	check(r.data["renewable"] and r.data["saved_to_device"], "renewable and saved")
+	check(r.data["new_player"], "a new player for a new account")
+	check(c.auth.has_identity("splattervault"), "a splattervault identity")
+	var sv_player: String = c.auth.get_player_id()
+	if check_eq(codes.size(), 1, "on_code called once"):
+		var info: Dictionary = codes[0]
+		check(str(info.get("user_code")).length() == 9 and str(info.get("user_code")).substr(4, 1) == "-", "a XXXX-XXXX user code")
+		check(str(info.get("verification_uri_complete")).ends_with(str(info.get("user_code"))), "the complete URI carries the code")
+		check(not info.has("device_code") and not JSON.stringify(info).contains("svdc1_"), "never the device code")
+	check_eq(spy.since(mark, SV_START).size(), 1, "one start")
+	var polls: Array = spy.since(mark, SV_POLL)
+	if check(polls.size() >= 1, "polled"):
+		check_eq(polls[polls.size() - 1]["status"], 200, "the last poll was the approval")
+
+	# ── the same account again: the same player (slow_down first when the mock is ours) ───────────────────
+	if _mock.private_mock:
+		await _mock.fault({"match": "/player-auth/splattervault/activation/poll", "method": "POST", "status": 400, "error": "slow_down", "times": 1})
+	mark = spy.mark()
+	var started := Time.get_ticks_msec()
+	r = await c.auth.sign_in_with_splattervault(func(info):
+		await _mock.control("POST", "/__mock/activation/approve", {"userCode": info["user_code"], "accountId": account}))
+	var took := Time.get_ticks_msec() - started
+	if check_ok(r, "signed in again"):
+		check_eq(c.auth.get_player_id(), sv_player, "the same player for the same account")
+		check(not r.data["new_player"], "not new")
+	polls = spy.since(mark, SV_POLL)
+	if _mock.private_mock and check_eq(polls.size(), 2, "slow_down, then the approval: " + spy.routes_since(mark)):
+		check_eq(polls[0]["status"], 400, "the first poll was slowed down")
+		check(took >= 5500, "waited 5 s more after slow_down (%d ms)" % took)
+
+	# ── declined, expired, cancelled: each ends it, and the signed-in player stays ─────────────────────────
+	r = await c.auth.sign_in_with_splattervault(func(info):
+		await _mock.control("POST", "/__mock/activation/deny", {"userCode": info["user_code"]}))
+	check_error(r, "access_denied", 400, "declined on the website")
+	r = await c.auth.sign_in_with_splattervault(func(info):
+		await _mock.control("POST", "/__mock/activation/expire", {"userCode": info["user_code"]}))
+	check_error(r, "expired_token", 400, "the code ran out")
+	mark = spy.mark()
+	r = await c.auth.sign_in_with_splattervault(func(_info): c.auth.cancel_splattervault_sign_in())
+	check_error(r, SVError.CANCELLED, 0, "cancelled from on_code")
+	check_eq(spy.since(mark, SV_POLL).size(), 0, "nothing polled after a cancel")
+	if _mock.private_mock:
+		await _mock.control("POST", "/__mock/config", {"activationInterval": 5})
+	mark = spy.mark()
+	var waiting := []
+	var go := func(): waiting.append(await c.auth.sign_in_with_splattervault(func(_info): pass))
+	go.call()
+	check(await wait_until(func(): return spy.since(mark, SV_START).size() == 1), "the code is out")
+	await tree.create_timer(0.3).timeout
+	var cancelled_at := Time.get_ticks_msec()
+	check(c.auth.cancel_splattervault_sign_in(), "one was waiting")
+	check(await wait_until(func(): return waiting.size() == 1, 120), "it answered")
+	var answered_in := Time.get_ticks_msec() - cancelled_at
+	if waiting.size() == 1:
+		check_error(waiting[0], SVError.CANCELLED, 0, "cancelled while waiting")
+	check(answered_in < 1000, "within a moment, not at the end of the wait (%d ms)" % answered_in)
+	if _mock.private_mock:
+		check_eq(spy.since(mark, SV_POLL).size(), 0, "no poll (the cancel came during the 5 s wait)")
+		await _mock.control("POST", "/__mock/config", {"activationInterval": 1})
+	check_eq(c.auth.get_player_id(), sv_player, "the SplatterVault player is still signed in")
+	check_eq(c.auth.get_method(), "splattervault", "as before")
+
+	# ── renewal: a token_expired, then the refresh token; still a SplatterVault sign-in ──────────────────────
+	await _mock.fault({"match": "/player-auth/me", "method": "GET", "tokenExpired": true, "times": 1})
+	mark = spy.mark()
+	r = await c.auth.get_me()
+	check_ok(r, "me after a token_expired")
+	var me_sends: Array = spy.since(mark, "GET /player-auth/me")
+	if me_sends.size() == 2:
+		check_eq(spy.since(mark, "POST /player-auth/refresh").size(), 1, "one refresh")
+		check(me_sends[0]["auth_hash"] != me_sends[1]["auth_hash"], "resent with the new token")
+	elif _mock.private_mock:
+		check(false, "expected token_expired, refresh, resend; got: " + spy.routes_since(mark))
+	check_eq(c.auth.get_method(), "splattervault", "renewed as a SplatterVault sign-in")
+	r = await c.auth.refresh()
+	if check_ok(r, "refresh()"):
+		check_eq(r.data["method"], "splattervault", "refresh() keeps the method")
+
+	# ── the studio switches Sign in with SplatterVault off for a while: renewals paused, nothing lost ─────────
+	if _mock.private_mock:
+		await _mock.control("POST", "/__mock/config", {"providers": {"splattervault": false}})
+		r = await c.auth.refresh()
+		check_error(r, SVError.SIGN_IN_PAUSED, 403, "refresh() while switched off: sign_in_paused")
+		check(c.auth.is_signed_in(), "still signed in while paused")
+		await _mock.control("POST", "/__mock/config", {"providers": {"splattervault": true}})
+		r = await c.auth.refresh()
+		if check_ok(r, "refresh() once switched back on: the kept refresh token renews"):
+			check_eq(r.data["method"], "splattervault", "still a SplatterVault sign-in")
+
+	# ── leave the SplatterVault sign-in stored for the second run ──────────────────────────────────────────
+	var marker := FileAccess.open(SV_MARKER, FileAccess.WRITE)
+	if check(marker != null, "write the SplatterVault marker"):
+		marker.store_string(JSON.stringify({"player_id": sv_player, "method": "splattervault"}))
+		marker.close()
+	if _mock.private_mock:
+		await _mock.control("POST", "/__mock/config", {"activationInterval": 5})
+	print("        splattervault: %d requests; restored by the --restart run" % spy.sent.size())
 	done()
 
 

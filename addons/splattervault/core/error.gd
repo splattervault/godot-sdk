@@ -11,7 +11,8 @@ extends RefCounted
 ## [member status] 0 means no HTTP answer came with this error: either nothing was sent (the SDK refused the call
 ## itself) or no answer arrived. Codes made by the SDK itself: [constant NETWORK_ERROR], [constant TIMEOUT],
 ## [constant NOT_SIGNED_IN], [constant NOT_CONFIGURED], [constant INVALID_ARGUMENT],
-## [constant STORAGE_UNREADABLE], [constant PLAYER_CHANGED]; [constant REDIRECT_REFUSED] keeps the 3xx status; [code]token_expired[/code] with status 0 is the SDK repeating the API's earlier
+## [constant STORAGE_UNREADABLE], [constant PLAYER_CHANGED], [constant SUPERSEDED], [constant CANCELLED];
+## [constant REDIRECT_REFUSED] keeps the 3xx status; [code]token_expired[/code] with status 0 is the SDK repeating the API's earlier
 ## answer for a token it already refused (nothing was sent). [constant INVALID_RESPONSE] keeps the HTTP status of
 ## an answer the SDK could not read.
 
@@ -37,6 +38,13 @@ const PLAYER_CHANGED := "player_changed"
 ## A sign-in, renewal or restore whose answer arrived after a newer sign-in or a sign-out: it was not used (any
 ## refresh token it carried was ended on the server). The newer sign-in or the sign-out stands.
 const SUPERSEDED := "superseded"
+## The game cancelled the call ([code]SplatterVault.auth.cancel_splattervault_sign_in()[/code]). Nothing changed.
+const CANCELLED := "cancelled"
+## The API's answer (403) to renewing a SplatterVault sign-in while the game has Sign in with SplatterVault switched
+## off for now ([code]refresh()[/code], [code]restore()[/code], or a request whose token ran out). Not final: the
+## sign-in and its refresh token are kept, and the same refresh token renews again once the studio switches it back
+## on. Try again later; only [code]refresh_invalid[/code] ends a sign-in.
+const SIGN_IN_PAUSED := "sign_in_paused"
 ## The API answered with a redirect (3xx). The SDK never follows one, so the player token never travels to another
 ## origin; [member status] holds the 3xx status (0 when the engine did not report it). Check base_url.
 const REDIRECT_REFUSED := "redirect_refused"
@@ -51,6 +59,9 @@ var message: String = ""
 var retry_after: float = -1.0
 ## [code]details[/code] of the refusal (for example the current versions of a [code]version_conflict[/code]), or null.
 var details: Variant = null
+## A [code]slow_down[/code] answer's [code]interval[/code] (Sign in with SplatterVault): the seconds the API wants
+## between two polls from now on. -1.0 when the answer named none.
+var interval: float = -1.0
 ## The framework answer's [code]name[/code] (such as [code]NOT_FOUND[/code]), or empty.
 var error_name: String = ""
 ## The framework answer's [code]errors[/code], or null.
@@ -126,6 +137,8 @@ static func default_message(p_status: int, p_code: String) -> String:
 		return "Call SplatterVault.configure() first."
 	if p_code == PLAYER_CHANGED:
 		return "Another player is signed in now; the request was not sent."
+	if p_code == CANCELLED:
+		return "Cancelled by the game."
 	if p_code == REDIRECT_REFUSED:
 		return "The API answered with a redirect, which the SDK does not follow. Check base_url."
 	if not p_code.is_empty():

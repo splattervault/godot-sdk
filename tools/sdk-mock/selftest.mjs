@@ -84,11 +84,11 @@ async function call(method, path, { body, token, headers = {}, expect, label, ra
   }
   if (status !== 304) {
     const cc = res.headers.get("cache-control");
-    const expected = found.template === "/player-auth/keys" && status === 200 ? "private, max-age=300"
+    const expected = (found.template === "/player-auth/keys" || found.template === "/regions/areas") && status === 200 ? "private, max-age=300"
       : found.template === "/player-data/games/{game}/public" && status === 200 ? "public, max-age=30" : "no-store";
     ok(cc === expected, `${name}: Cache-Control ${cc} (expected ${expected})`);
   }
-  if (json) for (const k of ["token", "refreshToken", "deviceSecret"]) if (typeof json[k] === "string") issued.add(json[k]);
+  if (json) for (const k of ["token", "refreshToken", "deviceSecret", "deviceCode"]) if (typeof json[k] === "string") issued.add(json[k]);
   return { status, json, headers: res.headers };
 }
 const control = async (method, path, body) => {
@@ -105,6 +105,7 @@ async function main() {
   try {
     await flow(mock);
     await ttlFlow();
+    await shortActivationFlow();
   } finally {
     mock.server.close();
   }
@@ -327,6 +328,22 @@ async function flow(mock) {
   const raw = await fetch(base + "/rest/store/me", { headers: { Authorization: "Bearer " + t } });
   ok(raw.status === 502 && (await raw.text()).startsWith("<html>") && raw.headers.get("content-type").startsWith("text/html"), "fault: raw non-JSON body");
 
+  console.log("11c. region areas (public; a game's own regions with an API key)");
+  const plainRes = await call("GET", "/regions/areas", { expect: 200 });
+  const plain = plainRes.json;
+  const ids = plain.areas.map((a) => a.id);
+  ok(ids.join() === "us-east,us-central,us-west,europe,southeast-asia,south-asia,oceania", "areas: the seven areas, in display order");
+  ok(!plain.areas.some((a) => a.regions.includes("VMIA")), "areas: no game, no Vultr city");
+  const anon = (await call("GET", "/regions/areas?gameKey=" + mock.test.gameKey, { expect: 200, label: "areas: gameKey without a key" })).json;
+  ok(JSON.stringify(anon) === JSON.stringify(plain), "areas: a private game without a key answers as no game");
+  const own = (await call("GET", "/regions/areas?gameKey=4242", { headers: { "X-API-Key": "sv_org_mock_key" }, expect: 200, label: "areas: gameKey with a key" })).json;
+  ok(own.areas[0].regions.join() === "NYC3,NYC1,TOR1,ATL1,VMIA", "areas: the game's own Vultr city with a key");
+  const pools = await call("GET", "/regions/areas?for=pools&gameKey=4242", { headers: { "X-API-Key": "sv_org_mock_key" }, expect: 200, label: "areas: for=pools" });
+  ok(!pools.json.areas.some((a) => a.regions.includes("VMIA")), "areas: pools never list a Vultr city");
+  await call("GET", "/regions/areas", { headers: { "If-None-Match": plainRes.headers.get("etag"), "Cache-Control": "max-age=0" }, expect: 304, label: "areas: 304" });
+  const bad = (await call("GET", "/regions/areas?for=servers", { expect: 400, label: "areas: bad for" })).json;
+  ok(bad.name === "BAD_REQUEST" && /sessions/.test(bad.message), "areas: 400 in the platform's shape");
+
   console.log("12. faults, expiry, sign-out, erase");
   await control("POST", "/fault", { match: "/store/me/purchases", times: 2, status: 503, retryAfter: 1 });
   const f1 = await call("POST", "/store/me/purchases", { token: t, headers: { "Idempotency-Key": "fault-1" }, body: buy, expect: 503, label: "fault 503 #1" });
@@ -359,12 +376,202 @@ async function flow(mock) {
   const nrb = await nr.json();
   ok(nr.status === 404 && nrb.error === "not_found", "unknown route: 404 not_found (not a spec operation)");
 
+  await svFlow(mock);
+
   console.log("13. request log never holds secrets");
   const log = JSON.stringify(await control("GET", "/requests"));
   ok([...issued].every((s) => !log.includes(s)), `request log: none of ${issued.size} issued tokens/secrets appear`);
   ok(!log.includes("correct horse") && !log.includes("battery staple"), "request log: no passwords");
   const reqs = JSON.parse(log).requests;
   ok(reqs.some((r) => r.headers.idempotencyKey === key1) && reqs.some((r) => r.headers.authorization === true), "request log: Idempotency-Key + Authorization presence");
+}
+
+async function svFlow(mock) {
+  console.log("12b. Sign in with SplatterVault: the device flow (checks in the API's order), refresh by the family's method");
+  const START = "/player-auth/splattervault/activation";
+  const POLL = "/player-auth/splattervault/activation/poll";
+  const TOKEN = "/player-auth/splattervault/token";
+  const amrOf = (t) => JSON.parse(Buffer.from(t.split(".")[1], "base64url")).amr;
+  const poll = (deviceCode, expect, label) => call("POST", POLL, { body: { ...G, deviceCode }, expect, label });
+  const start = async (label, body = G) => (await call("POST", START, { body, expect: 200, label })).json;
+  const errorOf = async (deviceCode, label) => (await poll(deviceCode, 400, label)).json;
+
+  const s1 = await start("activation (interval 5)");
+  ok(/^svdc1_[A-Za-z0-9_-]{43}$/.test(s1.deviceCode) && /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/.test(s1.userCode) &&
+    s1.interval === 5 && s1.expiresIn === 600 && s1.verificationUri === "https://splattervault.com/activate" &&
+    s1.verificationUriComplete === s1.verificationUri + "?code=" + s1.userCode, "activation: codes, interval 5, 600 s, verification URIs");
+  ok((await call("POST", START, { body: { gameId: 999 }, expect: 404, label: "activation: unknown game" })).json.error === "game_not_found", "activation: game_not_found");
+  ok((await errorOf(s1.deviceCode, "poll: pending")).error === "authorization_pending", "poll: authorization_pending");
+  const sd = await errorOf(s1.deviceCode, "poll again at once");
+  ok(sd.error === "slow_down" && sd.interval === 10 && sd.details === undefined, "poll again at once: slow_down { error, message, interval: 10 }");
+  const sd2 = await errorOf(s1.deviceCode, "poll at once a third time");
+  ok(sd2.error === "slow_down" && sd2.interval === 15, "a slowed-down poll does not move the clock: slow_down again, interval 15");
+  const listed = await control("GET", "/activation");
+  ok(listed.activations.some((a) => a.userCode === s1.userCode && a.status === "pending" && a.interval === 15) && !JSON.stringify(listed).includes(s1.deviceCode),
+    "GET /__mock/activation: the code pending at interval 15, never a device code");
+  const ap1 = await control("POST", "/activation/approve", { userCode: s1.userCode.toLowerCase().replace("-", " "), accountId: "sv-a", displayName: "Nova" });
+  ok(ap1.ok === true && ap1.newPlayer === true && ap1.accountId === "sv-a", "approve (code typed in lower case with a space): a new player");
+  ok((await errorOf(s1.deviceCode, "poll: approved but too soon")).interval === 20, "approved but polled too soon: still slow_down (interval 20)");
+  ok((await control("POST", "/splattervault/disconnect", { accountId: "sv-a" })).ok === true, "disconnect control (account sv-a)");
+  ok((await errorOf(s1.deviceCode, "poll: approved, then disconnected")).error === "access_denied", "an uncollected approval ends declined on disconnect: access_denied");
+
+  await control("POST", "/config", { activationInterval: 0 }); // the short-interval test option
+  const s2 = await start("activation (interval 0)");
+  ok(s2.interval === 0, "config activationInterval 0");
+  await poll(s2.deviceCode, 400, "poll: pending (interval 0)");
+  await poll(s2.deviceCode, 400, "poll: pending again at once (interval 0: never slow_down)");
+  const ap2 = await control("POST", "/activation/approve", { userCode: s2.userCode, accountId: "sv-a" });
+  ok(ap2.newPlayer === false && ap2.playerId === ap1.playerId, "connected again after a disconnect: the same player");
+  const sv = (await poll(s2.deviceCode, 200, "poll: approved")).json;
+  ok(sv.player.id === ap1.playerId && sv.player.newPlayer === false && sv.player.displayName === "Nova" &&
+    sv.identities.map((i) => i.provider).join() === "splattervault" && /^svpr1_/.test(sv.refreshToken) && amrOf(sv.token)[0] === "splattervault",
+    "approved: that player (display name shared), a refresh token, amr splattervault");
+  ok((await errorOf(s2.deviceCode, "poll after the answer")).error === "expired_token", "answered once: then expired_token");
+  ok((await errorOf("svdc1_" + "A".repeat(43), "poll: unknown code")).error === "expired_token", "unknown code: expired_token");
+  ok((await errorOf("nope", "poll: malformed code")).error === "expired_token", "malformed code: expired_token (as the API)");
+  ok((await call("POST", POLL, { body: { ...G, deviceCode: 42 }, expect: 400, label: "poll: deviceCode not a string" })).json.error === "bad_request", "deviceCode not a string: bad_request");
+  await call("POST", POLL, { body: G, expect: 400, label: "poll: no deviceCode" });
+  await call("POST", POLL, { body: { deviceCode: s2.deviceCode }, expect: 400, label: "poll: no game" });
+
+  const r1 = (await call("POST", "/player-auth/refresh", { body: { refreshToken: sv.refreshToken }, expect: 200, label: "refresh a SplatterVault sign-in" })).json;
+  ok(amrOf(r1.token)[0] === "splattervault" && r1.player.id === sv.player.id && r1.refreshToken !== sv.refreshToken, "refresh: rotated, amr stays splattervault");
+  const grace = (await call("POST", "/player-auth/refresh", { body: { refreshToken: sv.refreshToken }, expect: 200, label: "refresh: grace replay" })).json;
+  ok(amrOf(grace.token)[0] === "splattervault", "the grace replay keeps amr splattervault too");
+  await call("POST", "/player-auth/email/code", { body: { ...G, email: "sv.email@example.com" }, expect: 202 });
+  const em = (await call("POST", "/player-auth/email/code/verify", { body: { ...G, email: "sv.email@example.com", code: "12345678" }, expect: 200 })).json;
+  await control("POST", "/config", { providers: { email: false } });
+  const r2 = (await call("POST", "/player-auth/refresh", { body: { refreshToken: grace.refreshToken }, expect: 200, label: "refresh: splattervault with email sign-in off" })).json;
+  const emOff = (await call("POST", "/player-auth/refresh", { body: { refreshToken: em.refreshToken }, expect: 401, label: "refresh: email with email sign-in off" })).json;
+  ok(emOff.error === "refresh_invalid" && emOff.message === "Email sign-in is off for this game.", "an email sign-in: refused as before");
+  await control("POST", "/config", { providers: { email: true } });
+  const emr = (await call("POST", "/player-auth/refresh", { body: { refreshToken: em.refreshToken }, expect: 200, label: "refresh an email sign-in" })).json;
+  ok(amrOf(emr.token)[0] === "email", "email refresh: amr email");
+
+  const s3 = await start("activation by gameKey", { gameKey: mock.test.gameKey });
+  await control("POST", "/activation/approve", { userCode: s3.userCode, accountId: "sv-a" });
+  const again = (await poll(s3.deviceCode, 200, "poll: approved again")).json;
+  ok(again.player.id === sv.player.id && again.player.newPlayer === false, "the same account: the same player");
+  const s4 = await start("activation to decline");
+  ok((await control("POST", "/activation/deny", { userCode: s4.userCode })).status === "denied", "deny control");
+  ok((await errorOf(s4.deviceCode, "poll: declined")).error === "access_denied", "declined: access_denied");
+  const s5 = await start("activation to expire");
+  ok((await control("POST", "/activation/expire", { userCode: s5.userCode })).expired === 1, "expire control");
+  ok((await errorOf(s5.deviceCode, "poll: expired")).error === "expired_token", "expired: expired_token");
+  ok((await control("POST", "/activation/expire", { userCode: "BBBB-BBBB" })).error === "not_found", "expire control: an unknown code is 404");
+  ok((await control("POST", "/activation/approve", { userCode: s5.userCode })).error === "not_found", "approve control: an expired code is 404");
+
+  console.log("12c. code exchange (browser redirect + PKCE)");
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+  issued.add(verifier);
+  const REDIRECT = "https://game.example.com/signed-in";
+  const ISS = "iss=https%3A%2F%2Fsplattervault.com";
+  const authorize = async (extra) => {
+    const a = await control("POST", "/authorize", { redirectUri: REDIRECT, codeChallenge: challenge, ...extra });
+    if (a.code) issued.add(a.code);
+    return a;
+  };
+  const exchange = (code, expect, label, over = {}) => call("POST", TOKEN, { body: { ...G, code, codeVerifier: verifier, redirectUri: REDIRECT, ...over }, expect, label });
+  const a1 = await authorize({ state: "st-1" });
+  ok(/^svac1_[A-Za-z0-9_-]{43}$/.test(a1.code) && a1.redirectTo === REDIRECT + "?code=" + a1.code + "&state=st-1&" + ISS, "authorize: redirect with code, state and iss");
+  ok((await exchange(a1.code, 400, "token: PKCE mismatch", { codeVerifier: crypto.randomBytes(32).toString("base64url") })).json.error === "invalid_grant", "PKCE mismatch: invalid_grant");
+  await exchange(a1.code, 400, "token: the code was spent by the refused try");
+  const a2 = await authorize({});
+  await exchange(a2.code, 400, "token: another redirect URI", { redirectUri: REDIRECT + "/" });
+  const a3 = await authorize({});
+  const t3 = (await exchange(a3.code, 200, "token: exchanged")).json;
+  ok(t3.player.id === a3.playerId && a1.newPlayer === true && t3.player.newPlayer === false && amrOf(t3.token)[0] === "splattervault" &&
+    /^svpr1_/.test(t3.refreshToken), "token: the account's player (made by the first approval), amr splattervault, a refresh token");
+  ok((await exchange(a3.code, 400, "token: code reuse")).json.error === "invalid_grant", "reuse: invalid_grant");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: t3.refreshToken }, expect: 401, label: "refresh: a reused code ended its sign-in" });
+  const a4 = await authorize({ redirectUri: "http://127.0.0.1:61234/cb?x=1" });
+  ok(a4.redirectTo === "http://127.0.0.1:61234/cb?x=1&code=" + a4.code + "&" + ISS, "authorize: parameters after the URI's own query");
+  await exchange(a4.code, 400, "token: a loopback URI with another port (the API wants the one presented)", { redirectUri: "http://127.0.0.1:5000/cb?x=1" });
+  const a5 = await authorize({ redirectUri: "http://127.0.0.1:61234/cb?x=1" });
+  const t5 = (await exchange(a5.code, 200, "token: the loopback URI as presented", { redirectUri: "http://127.0.0.1:61234/cb?x=1" })).json;
+  ok(t5.player.id === t3.player.id && t5.player.newPlayer === false, "token: the same account, the same player");
+  await exchange("x", 400, "token: malformed verifier", { codeVerifier: "short" });
+  ok((await exchange("x", 400, "token: malformed code")).json.error === "invalid_grant", "malformed code: invalid_grant");
+  ok((await call("POST", TOKEN, { body: { ...G, code: "x", codeVerifier: verifier }, expect: 400, label: "token: no redirectUri" })).json.error === "bad_request", "no redirectUri: bad_request");
+  const declined = await authorize({ approve: false, state: "s t" });
+  ok(declined.redirectTo === REDIRECT + "?error=access_denied&state=s+t&" + ISS, "authorize: declined (error=access_denied, state, iss)");
+  ok((await authorize({ state: "s".repeat(513) })).error === "bad_request", "authorize: state over 512 characters is refused");
+
+  console.log("12d. disconnect, unlink, erase, provider off");
+  const a6 = await authorize({}); // minted, then the account disconnects: the code is spent
+  const dc = await control("POST", "/splattervault/disconnect", {});
+  ok(dc.ok === true && dc.families >= 1 && dc.playerId === t3.player.id, "disconnect (default account): its refresh families end");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: t5.refreshToken }, expect: 401, label: "refresh after the account disconnected the game" });
+  await exchange(a6.code, 400, "token: a code minted before the disconnect");
+  ok((await control("POST", "/splattervault/disconnect", {})).error === "not_found", "disconnect twice: 404");
+  const s6 = await start("activation after the disconnect");
+  await control("POST", "/activation/approve", { userCode: s6.userCode });
+  const back = (await poll(s6.deviceCode, 200, "poll: connected again")).json;
+  ok(back.player.id === t3.player.id && back.player.newPlayer === false, "connected again: the same player");
+  ok((await call("DELETE", "/player-auth/link/splattervault", { token: back.token, expect: 409, label: "unlink the only identity" })).json.error === "last_identity", "unlink the only identity: last_identity");
+  await call("POST", "/player-auth/link/steam", { token: back.token, body: { ticket: "deadbeef5a5a" }, expect: 200, label: "link steam to the SplatterVault player" });
+  const s7 = await start("activation approved, then the identity is unlinked");
+  await control("POST", "/activation/approve", { userCode: s7.userCode });
+  const un = (await call("DELETE", "/player-auth/link/splattervault", { token: back.token, expect: 200, label: "unlink splattervault" })).json;
+  ok(un.identities.map((i) => i.provider).join() === "steam", "unlink splattervault: allowed, the player keeps steam");
+  ok((await errorOf(s7.deviceCode, "poll: approved, then unlinked")).error === "access_denied", "unlinked: the uncollected approval ends declined");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: back.refreshToken }, expect: 401, label: "refresh after the unlink" });
+  const s8 = await start("activation after the unlink");
+  const ap8 = await control("POST", "/activation/approve", { userCode: s8.userCode });
+  const fresh = (await poll(s8.deviceCode, 200, "poll: the account's next sign-in")).json;
+  ok(ap8.newPlayer === true && fresh.player.id !== back.player.id && fresh.player.newPlayer === true, "after an unlink the account gets a new player");
+  const s9 = await start("activation approved, then the player is erased");
+  await control("POST", "/activation/approve", { userCode: s9.userCode });
+  await call("DELETE", "/player-auth/me", { token: fresh.token, expect: 204, label: "erase the SplatterVault player" });
+  ok((await errorOf(s9.deviceCode, "poll: approved, then erased")).error === "access_denied", "erased: the uncollected approval ends declined");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: fresh.refreshToken }, expect: 401, label: "refresh after the erase" });
+  const s10 = await start("activation after the erase");
+  const ap10 = await control("POST", "/activation/approve", { userCode: s10.userCode });
+  ok(ap10.newPlayer === true && ap10.playerId !== fresh.player.id, "after an erase the account gets a new player");
+  const live = (await poll(s10.deviceCode, 200, "poll: after the erase")).json;
+
+  await control("POST", "/config", { providers: { splattervault: false } });
+  ok((await call("POST", START, { body: G, expect: 404, label: "activation: provider off" })).json.error === "provider_not_enabled", "provider off: provider_not_enabled");
+  await call("POST", POLL, { body: { ...G, deviceCode: s10.deviceCode }, expect: 404, label: "poll: provider off" });
+  await call("POST", TOKEN, { body: { ...G, code: a6.code, codeVerifier: verifier, redirectUri: REDIRECT }, expect: 404, label: "token: provider off" });
+  const off = (await call("POST", "/player-auth/refresh", { body: { refreshToken: live.refreshToken }, expect: 403, label: "refresh: provider off (paused)" })).json;
+  ok(off.error === "sign_in_paused" && off.message === "Sign in with SplatterVault is paused for this game. Try again later.", "refresh with the provider off: sign_in_paused (the API's message), not refresh_invalid");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: live.refreshToken }, expect: 403, label: "refresh: still paused (the token is not spent)" });
+  await control("POST", "/config", { providers: { splattervault: true } });
+  const resumed = (await call("POST", "/player-auth/refresh", { body: { refreshToken: live.refreshToken }, expect: 200, label: "refresh: the same token works again once switched on" })).json;
+  ok(amrOf(resumed.token)[0] === "splattervault", "resumed: still a SplatterVault sign-in");
+  await call("POST", "/player-auth/refresh", { body: { refreshToken: r2.refreshToken }, expect: 200, label: "refresh: another account's sign-in is untouched" });
+  ok((await control("POST", "/config", { activationInterval: 1.5 })).error === "bad_request", "config: activationInterval must be whole seconds");
+  await control("POST", "/config", { activationInterval: 5 });
+  ok(!JSON.stringify(await control("GET", "/requests")).includes(verifier), "request log: no PKCE verifier");
+}
+
+async function shortActivationFlow() {
+  console.log("15. Sign in with SplatterVault options (separate mock, --activation-interval 1 --activation-ttl 2 --rate-limits)");
+  const m = await startMock({ port: 0, host: "127.0.0.1", activationInterval: 1, activationTtl: 2, rateLimits: true, quiet: true });
+  const saved = base;
+  base = `http://127.0.0.1:${m.port}`;
+  const POLL = "/player-auth/splattervault/activation/poll";
+  try {
+    const a = (await call("POST", "/player-auth/splattervault/activation", { body: G, expect: 200 })).json;
+    const d = (await call("POST", "/player-auth/splattervault/activation", { body: G, expect: 200 })).json;
+    ok(a.interval === 1 && a.expiresIn === 2, "options: interval 1, lifetime 2");
+    await control("POST", "/activation/deny", { userCode: d.userCode });
+    await call("POST", POLL, { body: { ...G, deviceCode: a.deviceCode }, expect: 400, label: "short: pending" });
+    await sleep(1100);
+    ok((await call("POST", POLL, { body: { ...G, deviceCode: a.deviceCode }, expect: 400, label: "short: pending after the interval" })).json.error === "authorization_pending", "polled after the interval: no slow_down");
+    await sleep(1100);
+    ok((await call("POST", POLL, { body: { ...G, deviceCode: a.deviceCode }, expect: 400, label: "short: expired" })).json.error === "expired_token", "lifetime 2 s: expired_token");
+    ok((await call("POST", POLL, { body: { ...G, deviceCode: d.deviceCode }, expect: 400, label: "short: declined, then expired" })).json.error === "access_denied", "declined and expired: access_denied (the API checks declined first)");
+    for (let i = 0; i < 20; i++) await call("POST", "/player-auth/splattervault/activation", { body: G, label: "a pending code" });
+    const limited = await call("POST", "/player-auth/splattervault/activation", { body: G, expect: 429, label: "the 21st pending code of one address" });
+    ok(limited.json.error === "rate_limited" && limited.headers.get("retry-after") !== null, "20 pending codes per address: rate_limited with Retry-After");
+    const log = JSON.stringify(await control("GET", "/requests"));
+    ok(!log.includes(a.deviceCode), "request log: no device code");
+  } finally {
+    m.server.close();
+    base = saved;
+  }
 }
 
 async function ttlFlow() {

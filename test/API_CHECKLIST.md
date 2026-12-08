@@ -90,3 +90,11 @@ Legend: **ok** = present in the 4.2 reference with the signature shown; notes sa
 - No identifier is `namespace`, `trait` or `yield` (reserved) or `when` (a keyword from 4.3).
 - Comparisons never mix unrelated types (`==` between an int and a String errors at run time in Godot 4): values from the API are checked with `typeof()` first.
 - No typed Dictionaries (4.4+), no `is not` (4.3+), no typed `for` variables, no `@export_custom` or other post-4.2 syntax.
+- A lambda never calls a `static func` of its script unless it also uses the instance (a member, a non-static
+  method): Godot 4.2.2 runs such a lambda with no `self` and fails with "Nonexistent function '...' in base 'Nil'"
+  (seen while adding the Sign in with SplatterVault tests, 2026-12-07; 4.7.2 is fine). Test helpers called from
+  lambdas are therefore instance methods.
+- Inner classes may extend a script by path (`class FrameClock extends "res://test/support/fake_clock.gd":`, a test
+  clock whose waits take process frames): standard GDScript 2.0 syntax, run on 4.2.2 and 4.7.2.
+- `sign_in_with_splattervault()` waits between polls in steps of at most 0.25 s (`clock.delay()` each time) instead
+  of one long wait, so a cancel is noticed within a step without leaving a coroutine waiting on a freed object.

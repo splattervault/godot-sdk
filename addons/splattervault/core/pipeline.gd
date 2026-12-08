@@ -117,6 +117,7 @@ static func error_from_response(status: int, headers: Dictionary, body: String, 
 	var details = null
 	var error_name := ""
 	var errors = null
+	var interval := -1.0
 	if not body.strip_edges().is_empty():
 		var parsed := Util.parse_json(body)
 		if parsed[0] and typeof(parsed[1]) == TYPE_DICTIONARY:
@@ -124,12 +125,19 @@ static func error_from_response(status: int, headers: Dictionary, body: String, 
 			code = Util.str_of(o, "error")
 			message = Util.str_of(o, "message")
 			details = o.get("details")
+			# slow_down names the poll interval next to error and message (or, from an older API, in details).
+			interval = Util.num_of(o, "interval", -1.0)
+			if interval <= 0.0:
+				interval = Util.num_of(details, "interval", -1.0)
+			if not is_finite(interval) or interval <= 0.0:
+				interval = -1.0
 			if code.is_empty():
 				error_name = Util.str_of(o, "name")
 				errors = o.get("errors")
 	var e: SVError = SVError.new(status, code, message, retry_after, details)
 	e.error_name = error_name
 	e.errors = errors
+	e.interval = interval
 	return e
 
 

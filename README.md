@@ -15,7 +15,8 @@ player data, and an in-game store with virtual currencies.
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Results and errors](#results-and-errors)
-- [Signing players in](#signing-players-in) (guest, email, Meta Quest, Steam, Xsolla, PlayFab, Supabase, your backend)
+- [Signing players in](#signing-players-in) (guest, email, Sign in with SplatterVault, Meta Quest, Steam, Xsolla,
+  PlayFab, Supabase, your backend)
 - [Staying signed in](#staying-signed-in)
 - [The player's account](#the-players-account)
 - [Player data](#player-data)
@@ -44,7 +45,7 @@ Your game id is on the **Sign-in** tab of your game in the SplatterVault game co
 func _ready() -> void:
 	SplatterVault.configure(42)  # your game id
 
-	# Sign the player of the last run back in (an email sign-in or a guest), if any.
+	# Sign the player of the last run back in (an email or SplatterVault sign-in, or a guest), if any.
 	var r = await SplatterVault.auth.restore()
 	if not r.ok:
 		print("Offline? ", r.error.code)  # never "signed out": try again later
@@ -94,7 +95,9 @@ handle a code you do not know by its `status`. Codes made by the SDK itself have
 | `token_expired` (status 0) | The SDK repeating an earlier `token_expired` for a sign-in that ended. Nothing was sent. |
 | `player_changed` | The request was made for another player than the one signed in now (a sign-in while it waited, or another player's pending change): it was not sent. |
 | `redirect_refused` | The API answered with a redirect, which the SDK never follows (keeps the 3xx status). |
-| `superseded` | A sign-in (or the SDK's renewal or restore) whose answer arrived after a newer sign-in or a sign-out: it was not used; the newer one stands. |
+| `superseded` | A sign-in (or the SDK's renewal or restore) whose answer arrived after a newer sign-in or a sign-out: it was not used; the newer one stands. Also a `sign_in_with_splattervault()` ended by another sign-in, a sign-out, an erase or a newer call. |
+| `cancelled` | `cancel_splattervault_sign_in()` stopped a `sign_in_with_splattervault()` (or its `on_code`'s object was freed before the code could be shown). Nothing changed. |
+| `sign_in_paused` | 403 from the API: renewals of a SplatterVault sign-in are paused (the studio switched Sign in with SplatterVault off for the game). Not final: the refresh token is kept, nobody is signed out, retry later. |
 | `change_in_progress` | Store: this Idempotency-Key belongs to another change that is being sent or kept unanswered. Nothing was sent; `outcome_unknown` is true. |
 
 ```gdscript
@@ -137,6 +140,63 @@ var r2 = await SplatterVault.auth.sign_in_with_password("ada@example.com", "a lo
 
 Pass a `new_password` to `verify_email_code` to set or reset the password. Email sign-ins are renewed by the SDK
 with their refresh token, also after a restart.
+
+### Sign in with SplatterVault
+
+Players who have a SplatterVault account approve the game on the SplatterVault website, on their phone or computer
+(the device flow): the game shows a short code and an address, the player enters the code there, signs in to
+SplatterVault and approves. Turn **Sign in with SplatterVault** on in the game console's Sign-in tab first.
+
+```gdscript
+var r = await SplatterVault.auth.sign_in_with_splattervault(func(info):
+	# Show info.user_code (such as BCDF-GHJK) and info.verification_uri; info.verification_uri_complete carries the
+	# code already (a QR code of it saves typing). Only the player's own game should show them a code.
+	code_label.text = "Go to %s and enter %s" % [info.verification_uri, info.user_code])
+if r.ok:
+	print("Signed in: ", r.data.player.id)  # r.data.method is "splattervault"
+elif r.error.code == "access_denied":
+	show_message("Sign-in declined.")
+elif r.error.code == "expired_token":
+	show_message("The code expired: try again.")
+
+# A "Cancel" button: the call above then answers "cancelled" at once.
+SplatterVault.auth.cancel_splattervault_sign_in()
+```
+
+- `on_code` gets `{ user_code, verification_uri, verification_uri_complete, expires_in, expires_at, interval }`
+  (`expires_at` in Unix seconds on this device's clock). It is called once and not awaited.
+- The SDK asks the API every `interval` seconds (5 unless the API names another), and after a `slow_down` 5 seconds
+  more from then on (or the longer interval that answer names). No answer, 408, 429 and 5xx are polled again after a
+  wait that doubles with each such failure in a row (10, 20, 40, then at most 60 s; never shorter than the interval,
+  never sooner than Retry-After), until the code runs out (10 minutes). It sends no poll that would land at the code's
+  end (the API could only answer `slow_down`): the call then answers `expired_token` with status 0 (400 when the API
+  said so). `access_denied` means the player declined. The first request is never sent again by itself: offer "get a
+  new code". The Unity and Unreal SDKs poll by the same rules.
+- `cancel_splattervault_sign_in()` answers the call at once, also while a poll is on its way: that poll's answer is
+  not used (an approval it brings is ended on the server).
+- What the game gets: a player of your studio (the same one each time that account signs in to a game of your
+  studio), its identities (`splattervault`, with no account id) and, if the player ticked it, its display name.
+  Never the email or the website sign-in.
+- It is renewable like an email sign-in: the refresh token is stored with its player and renewed by the SDK, and
+  `restore()` brings the player back after a restart. While the studio has Sign in with SplatterVault switched off for
+  the game, renewals answer 403 `sign_in_paused`: not final (the refresh token is kept, nobody is signed out, the
+  current token works until it runs out, then requests and `restore()` answer `sign_in_paused`; the same refresh token
+  renews once it is back on). The player disconnects the game on the SplatterVault website
+  (account settings); the next renewal then ends with `sign_in_required` (`reason` `refresh_invalid`, `method`
+  `splattervault`): show the code again. A player token already issued (about an hour) is not recalled.
+- The player signed in now (a guest, for example) stays signed in, and renewed, while the code shows; the new sign-in
+  replaces them only once approved. Another sign-in, a sign-out, an erase or a second call meanwhile ends the waiting
+  call with `superseded` (a sign-in the API ends meanwhile does not). If the answer to the approving poll is lost (no connection at that moment), the code is
+  spent: the call keeps polling, gets `expired_token`, and the player starts again.
+- The device code that polls is a secret: the SDK keeps it in memory only (never logged, stored or handed to the
+  game).
+- `unlink("splattervault")` removes the link from inside the game (refused with `last_identity` when it is the
+  player's only way in): the API ends every SplatterVault sign-in of the player, and the account's next sign-in makes a
+  new player. When this device is signed in with it, its refresh token is deleted at once; the player token lasts
+  until it runs out. `remove_email()` likewise ends every refresh-token sign-in of the player, SplatterVault ones
+  too.
+- On a Meta Quest, opening a browser leaves the game: show the code and a QR code of `verification_uri_complete`
+  for the player's phone (`OS.shell_open(info.verification_uri_complete)` opens it on desktop platforms).
 
 ### Meta Quest
 
@@ -205,7 +265,8 @@ runs out, `sign_in_required` is emitted and your backend issues a new one.
 
 ## Staying signed in
 
-- **Renewal:** an email sign-in renews itself with its refresh token, a guest with its device secret, a little before
+- **Renewal:** an email or SplatterVault sign-in renews itself with its refresh token (it stays the same method), a
+  guest with its device secret, a little before
   the token runs out (`renew_before_expiry`, 120 s) and after a `token_expired`. Many requests at once share one
   renewal.
 - **Platform sign-ins** (Meta, Steam, Xsolla, PlayFab, Supabase, studio) need a fresh proof. Set
@@ -222,24 +283,27 @@ SplatterVault.auth.reauthenticate = func(info):
 - **Signals:** `signed_in(result)`, `signed_out()`, `sign_in_required(info)` (`info.reason`: `token_expired`,
   `token_invalid`, `player_deleted`, `refresh_invalid`, `device_secret_rejected`; `info.method`; `info.error_code`),
   and `storage_failed(info)` (`item`, `operation`; never a value).
-- **Restore at start-up:** `restore()` signs the last player back in without asking them (email or guest only; it
-  answers false after a platform sign-in: `get_last_sign_in_method()` says which platform to use). Offline is an
-  error, never "signed out".
-- **Sign out:** `sign_out()` ends the email sign-in and forgets the token; the guest secret stays unless
-  `sign_out(true)` (the guest's only way back in).
+- **Restore at start-up:** `restore()` signs the last player back in without asking them (email, SplatterVault or
+  guest only; it answers false after a platform sign-in: `get_last_sign_in_method()` says which platform to use).
+  Offline is an error, never "signed out".
+- **Sign out:** `sign_out()` ends the email or SplatterVault sign-in and forgets the token; the guest secret stays
+  unless `sign_out(true)` (the guest's only way back in).
 - **Races:** every sign-in, sign-out and erase starts a new session count; a game sign-in starts it before it sends.
   A renewal or restore that answers after one of them is dropped (its new refresh token is ended on the server), a
   request that comes back 401 after a sign-out never renews or calls `reauthenticate`, erase forgets only the erased
   player's records, and a password or email change keeps its new refresh token only while that player is still signed
   in. Of two sign-ins started at once, the last one started wins (the other answers `superseded`). A request never
-  goes out as a player who signed in while it waited (`player_changed`).
+  goes out as a player who signed in while it waited (`player_changed`). `sign_in_with_splattervault()` starts its
+  count only when the player approved (not when the code shows), so the current player's renewals during those
+  minutes are kept.
 
 ## The player's account
 
 ```gdscript
 var me = await SplatterVault.auth.get_me()                       # { player, game, identities }
 await SplatterVault.auth.link_steam(ticket_bytes, "", size)      # or a hex String; also link_meta, link_xsolla, ...
-await SplatterVault.auth.unlink("steam")                         # "device" too; never the player's last way in
+await SplatterVault.auth.unlink("steam")                         # "device", "splattervault" too; never the
+                                                                 # player's last way in
 await SplatterVault.auth.request_link_email_code("ada@example.com")
 await SplatterVault.auth.add_email("ada@example.com", code, "optional password")
 await SplatterVault.auth.change_email("new@example.com", code, current_password)  # or old_code
@@ -371,7 +435,8 @@ off); `configure()` refuses a policy with NaN, infinite or negative numbers.
 
 - **No API keys in the game.** The add-on never sends an `X-API-Key` (it strips one if you try) and calls only player
   and public routes. Organization keys belong on your servers only.
-- **Never logged:** tokens, refresh tokens, guest secrets, passwords and proofs never appear in the SDK's log lines.
+- **Never logged:** tokens, refresh tokens, guest secrets, passwords, proofs and the device code of a Sign in with
+  SplatterVault never appear in the SDK's log lines (the device code is not stored either).
   `get_player_token()` is for your own game server: keep it in memory.
 - **Storage is obfuscation, not a hardware keystore.** Godot has no keychain API. The SDK keeps refresh tokens, the
   guest secret, the last sign-in and pending store changes in `user://splattervault/`, one file per value, written with
@@ -454,5 +519,6 @@ node tools/sdk-mock/selftest.mjs      # the mock's own check against the API des
 oldest supported Godot (4.2) and the latest 4.x.
 
 The integration runs twice (`--integration`, then `--restart` in a new process) to check that the session comes back
-after a restart. Without `SV_MOCK_URL` it uses a shared mock at `http://127.0.0.1:8787`, where it never resets or
+after a restart: an email sign-in and a Sign in with SplatterVault (approved, declined, expired and cancelled
+through the mock's `/__mock/activation/*` controls, which stand in for the website). Without `SV_MOCK_URL` it uses a shared mock at `http://127.0.0.1:8787`, where it never resets or
 expires anything global and skips the exact checks of faults another client may have taken.

@@ -4,12 +4,12 @@ extends RefCounted
 ## [code]SplatterVault.auth[/code].
 ##
 ## [b]Tokens.[/b] The player token (about an hour) lives in memory only ([method get_player_token]). The refresh token
-## of an email sign-in and a guest's device secret go to storage ([SplatterVaultStorage]) and are never handed out.
-## Every player request carries the token; when it runs out the SDK renews it by itself where it can: an email
-## sign-in with its refresh token (one refresh at a time; the new refresh token is saved before the new player token
-## is used), a guest with this device's secret. Other sign-ins (Meta, Steam, Xsolla, PlayFab, Supabase, your
-## backend) need a fresh proof: the SDK emits [signal sign_in_required] and, when [member reauthenticate] is set,
-## awaits it and sends the request again once.[br][br]
+## of an email or SplatterVault-account sign-in and a guest's device secret go to storage ([SplatterVaultStorage]) and
+## are never handed out. Every player request carries the token; when it runs out the SDK renews it by itself where it
+## can: an email or SplatterVault-account sign-in with its refresh token (one refresh at a time; the new refresh token
+## is saved before the new player token is used), a guest with this device's secret. Other sign-ins (Meta, Steam,
+## Xsolla, PlayFab, Supabase, your backend) need a fresh proof: the SDK emits [signal sign_in_required] and, when
+## [member reauthenticate] is set, awaits it and sends the request again once.[br][br]
 ## [b]Expiry[/b] is measured on this device's clock: the token's lifetime (its [code]exp[/code] minus its
 ## [code]iat[/code], else one hour) counted from when the sign-in request was sent, so a device clock that is off by
 ## hours changes nothing.[br][br]
@@ -54,6 +54,8 @@ const PLAYFAB := "playfab"
 const SUPABASE := "supabase"
 ## Your backend vouched for the player (organization API key, on your server only).
 const STUDIO := "studio"
+## The player's SplatterVault account, approved on the SplatterVault website ([method sign_in_with_splattervault]).
+const SPLATTERVAULT := "splattervault"
 
 ## The player token ran out and the SDK cannot renew it (no refresh token or guest secret).
 const REASON_TOKEN_EXPIRED := "token_expired"
@@ -61,7 +63,8 @@ const REASON_TOKEN_EXPIRED := "token_expired"
 const REASON_TOKEN_INVALID := "token_invalid"
 ## The player was erased.
 const REASON_PLAYER_DELETED := "player_deleted"
-## The email sign-in ended (password changed elsewhere, signed out, expired, game moved).
+## The email or SplatterVault-account sign-in ended (password changed elsewhere, signed out, expired, game moved, the
+## game disconnected on the SplatterVault website).
 const REASON_REFRESH_INVALID := "refresh_invalid"
 ## No guest has this device's secret any more (unlinked or erased).
 const REASON_DEVICE_SECRET_REJECTED := "device_secret_rejected"
@@ -75,6 +78,23 @@ const MAX_LIFETIME := 86400.0
 const CLOCK_MARGIN := 5.0
 ## A refresh token is spent when the API reads it; a lost answer may be resent with it only within 30 seconds.
 const REFRESH_RESEND_WINDOW := 25.0
+
+## Seconds between two polls of [method sign_in_with_splattervault] when the API does not say (RFC 8628).
+const ACTIVATION_DEFAULT_INTERVAL := 5.0
+## The poll interval is kept within these bounds whatever the API answers.
+const _ACTIVATION_MIN_INTERVAL := 1.0
+const _ACTIVATION_MAX_INTERVAL := 600.0
+## A slow_down answer adds this many seconds to the interval (RFC 8628; the API's new interval is the old one plus 5).
+const _ACTIVATION_SLOW_DOWN_STEP := 5.0
+## After polls that got no answer (or 408, 429, 5xx), the wait doubles from the interval (at least 5 s) up to this.
+const _ACTIVATION_MAX_BACKOFF := 60.0
+## How long a code lasts when the API does not say.
+const _ACTIVATION_DEFAULT_LIFETIME := 600.0
+## A stopped flow leaves its wait between two polls within this many seconds (the caller was answered at once).
+const _ACTIVATION_WAIT_SLICE := 0.25
+
+## The sign-ins that come with a refresh token: renewed with it, and restored with it after a restart.
+const _REFRESH_METHODS := [EMAIL, SPLATTERVAULT]
 
 ## An answer that a newer sign-in or a sign-out replaced while it was on its way (SplatterVaultError.SUPERSEDED).
 const _SUPERSEDED := "superseded"
@@ -134,6 +154,27 @@ var _device_unsaved: bool = false
 var _epoch: int = 0
 ## erase_me() is waiting for its answer (a player_deleted then is the expected outcome, not news for the game).
 var _erasing: bool = false
+## The sign_in_with_splattervault() that is running, or null (one at a time).
+var _activation: _Activation = null
+
+
+## A sign_in_with_splattervault() in progress. Holds no secret: the device code stays inside the coroutine.
+class _Activation:
+	## Emitted once, when [member result] is set: the waiting sign_in_with_splattervault() answers it.
+	signal finished
+	## Why it must stop (SplatterVaultError.CANCELLED or SUPERSEDED), or empty while it runs.
+	var stop_code: String = ""
+	## The answer for the caller, set once: by the flow when it ends, or at once by a stop (the flow, possibly still
+	## waiting for a request, then ends on its own and its answer is not used).
+	var result = null
+	var answered: bool = false
+
+	func answer(r) -> void:
+		if answered:
+			return
+		answered = true
+		result = r
+		finished.emit()
 
 
 func _init(ctx) -> void:
@@ -143,6 +184,8 @@ func _init(ctx) -> void:
 ## Internal: forgets everything held in memory (a new configure()).
 func _reset() -> void:
 	var had := _session != null
+	var waiting := _activation
+	_activation = null
 	_epoch += 1
 	_session = null
 	_last_method = ""
@@ -156,6 +199,7 @@ func _reset() -> void:
 	_device_unsaved = false
 	if had:
 		signed_out.emit()
+	_stop_flow(waiting, SVError.SUPERSEDED)
 
 
 # ─── state ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -211,13 +255,16 @@ func get_token_expires_at_unix() -> float:
 
 # ─── restore ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-## Signs the player back in without asking them, the way they signed in last on this device: an email sign-in with
-## its stored refresh token, a guest with this device's secret. Call it once at start-up. Never another player:
+## Signs the player back in without asking them, the way they signed in last on this device: an email or
+## SplatterVault-account sign-in with its stored refresh token, a guest with this device's secret. Call it once at
+## start-up. Never another player:
 ## after a Meta, Steam, Xsolla, PlayFab, Supabase or studio sign-in, or a sign-out, [code]data[/code] is false even
 ## when a guest is stored (sign in with that platform again: [method get_last_sign_in_method] says which).
 ## [code]data[/code] is also false when nothing is stored or the API refused it. A network failure is an error
 ## ([method SplatterVaultError.is_network_error]), and unreadable storage is [code]storage_unreadable[/code], so
-## "offline" or "storage locked" is never "signed out".
+## "offline" or "storage locked" is never "signed out". A SplatterVault sign-in while the game has Sign in with
+## SplatterVault switched off is [code]sign_in_paused[/code] (403): its refresh token is kept, and a later restore
+## signs it in once the studio switches it back on.
 func restore() -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -231,7 +278,7 @@ func restore() -> SVResult:
 	var method := Util.str_of(last, "method")
 	if method.is_empty():
 		return _ok(false)
-	if method == EMAIL:
+	if _REFRESH_METHODS.has(method):
 		var usable := _usable_refresh_token(s, last)
 		if not usable.ok:
 			return usable
@@ -457,8 +504,10 @@ func sign_in_with_password(email: String, password: String) -> SVResult:
 	return _accept_answer(r, EMAIL, false, started, epoch)
 
 
-## Renews an email sign-in now with its refresh token (the SDK also does this by itself before the token runs out).
-## [code]refresh_invalid[/code] when the sign-in has ended. [code]data[/code] is the sign-in result.
+## Renews an email or SplatterVault-account sign-in now with its refresh token (the SDK also does this by itself
+## before the token runs out). [code]refresh_invalid[/code] when the sign-in has ended; [code]sign_in_paused[/code]
+## (403) while the game has Sign in with SplatterVault switched off, which is not final (nothing is dropped: try again
+## later). [code]data[/code] is the sign-in result.
 func refresh() -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -466,7 +515,7 @@ func refresh() -> SVResult:
 	if not usable.ok:
 		return usable
 	if str(usable.data).is_empty():
-		return _invalid("There is no email sign-in of this player to refresh on this device.")
+		return _invalid("There is no email or SplatterVault sign-in of this player to refresh on this device.")
 	var used := get_player_token()
 	var r: SVResult = await _quiet_renew.run(_renew_quiet_core.bind(used, _MODE_FORCE_REFRESH, _epoch))
 	if not r.ok:
@@ -478,10 +527,10 @@ func refresh() -> SVResult:
 	return _ok(_to_result(_session, _is_renewable_now(_session), not _refresh_unsaved))
 
 
-## Signs out on this device: ends the email sign-in (its refresh token) and forgets the player token. The next
-## [method restore] answers false. The guest secret stays unless [param forget_guest] is true: it is the guest's
-## only way back in, so forget it only when the player has another way to sign in (an email) or really wants a new
-## guest.
+## Signs out on this device: ends the email or SplatterVault-account sign-in (its refresh token) and forgets the
+## player token. The next [method restore] answers false. The guest secret stays unless [param forget_guest] is true:
+## it is the guest's only way back in, so forget it only when the player has another way to sign in (an email) or
+## really wants a new guest. A [method sign_in_with_splattervault] still waiting ends ([code]superseded[/code]).
 func sign_out(forget_guest: bool = false) -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -494,12 +543,214 @@ func sign_out(forget_guest: bool = false) -> SVResult:
 		forget_guest_on_device()
 	_write_last_sign_in("", "")
 	_clear_session(true)
+	# Last, once this device is signed out: the waiting call's caller resumes now and sees that state.
+	_stop_activation(SVError.SUPERSEDED)
 	if refresh_token.is_empty():
 		return _ok(null)
 	var r: SVResult = await _ctx.pipeline.send(_post("/player-auth/sign-out", {"refreshToken": refresh_token}, false), "")
 	if not r.ok:
 		_ctx.log_line("warning", "Signed out on this device; the server sign-out failed (%s)." % _code_or_status(r.error))
 	return _ok(null)
+
+
+# ─── SplatterVault account ──────────────────────────────────────────────────────────────────────────────────────
+
+## Signs the player in with their SplatterVault account, approved on the SplatterVault website (the device flow).
+## The SDK asks the API for a short code and hands it to [param on_code], which shows it; the player opens the
+## address on a phone or computer, signs in to SplatterVault there and approves the game; meanwhile the SDK asks the
+## API every few seconds and answers once the player decided. The game gets a player of this studio (the same one each
+## time this account signs in to a game of the studio): never the account's email or its website sign-in. Renewable
+## like an email sign-in: the refresh token is kept in storage, and [method restore] brings the player back after a
+## restart.[br][br]
+## [param on_code] is called once, not awaited, with [code]{ user_code, verification_uri,
+## verification_uri_complete, expires_in, expires_at, interval }[/code]: show [code]user_code[/code] (such as
+## [code]BCDF-GHJK[/code]) and [code]verification_uri[/code]. [code]verification_uri_complete[/code] carries the code
+## already (a QR code of it saves typing; on a headset, opening a browser leaves the game). [code]expires_at[/code] is
+## Unix seconds on this device's clock. Tell the player to enter only a code their own game shows.[br][br]
+## Polling (the same in every SplatterVault engine SDK): every [code]interval[/code] seconds (the API's, 5 unless it
+## names another; kept within 1 to 600). [code]slow_down[/code]: 5 s more from then on, or the longer interval the
+## answer names. No answer, 408, 429 and 5xx: polled again after a wait that doubles with each such failure in a row
+## (from the interval, at least 5 s: 10, 20, 40, then at most 60 s; never shorter than the interval, never sooner than
+## Retry-After), until the code runs out. No poll is sent when the wait would reach the code's end (the API could only
+## answer [code]slow_down[/code]): the call then answers [code]expired_token[/code] with status 0 at that end.[br][br]
+## [code]data[/code] is the sign-in result (see [signal signed_in]), method [constant SPLATTERVAULT]. It fails with
+## [code]access_denied[/code] (the player declined), [code]expired_token[/code] (the code ran out, or its approval was
+## already used: start again; status 0 when the SDK stopped at the code's end), [code]cancelled[/code]
+## ([method cancel_splattervault_sign_in], or [param on_code]'s object was freed before the code could be shown),
+## [code]superseded[/code] (another sign-in, a sign-out or an erase made meanwhile, or a newer call of this
+## function), or a sign-in refusal of the API ([code]provider_not_enabled[/code], [code]game_not_found[/code],
+## [code]rate_limited[/code] for the first request, ...). The player signed in now stays signed in (and renewed)
+## while it waits: the new sign-in replaces them once approved. A sign-in the API ends meanwhile (a refused token)
+## does not end the wait.
+func sign_in_with_splattervault(on_code: Callable) -> SVResult:
+	if not _ctx.configured:
+		return _ctx.not_configured()
+	if not on_code.is_valid():
+		return _invalid("on_code is required: it shows the player the code to enter on the SplatterVault website.")
+	# One at a time: a newer call ends the older one. This one is registered first: the older caller resumes inside
+	# the stop below, and a call it starts then replaces this one (the last one started runs, and can be cancelled).
+	var previous := _activation
+	var flow := _Activation.new()
+	_activation = flow
+	_stop_flow(previous, SVError.SUPERSEDED)
+	# Not awaited: a stop answers this call at once, even while a request of the flow is still on its way.
+	if flow.stop_code.is_empty():
+		_run_activation(flow, on_code)
+	if not flow.answered:
+		await flow.finished
+	if _activation == flow:
+		_activation = null
+	var r: SVResult = flow.result
+	return r
+
+
+## Stops the running [method sign_in_with_splattervault]: it answers [code]cancelled[/code] at once. A request
+## already on its way is abandoned: its answer is not used (when it brings the approval, that sign-in is ended on the
+## server). True when one was running.
+## [b]Synchronous[/b] (no request): it answers at once.
+func cancel_splattervault_sign_in() -> bool:
+	if _activation == null:
+		return false
+	_stop_activation(SVError.CANCELLED)
+	return true
+
+
+func _run_activation(flow: _Activation, on_code: Callable) -> void:
+	var r: SVResult = await _activation_core(flow, on_code)
+	flow.answer(r)
+
+
+## The device flow. The device code is a secret: it stays in this coroutine (never logged, stored or handed out).
+func _activation_core(flow: _Activation, on_code: Callable) -> SVResult:
+	var begun := _stamp()
+	var start: SVResult = await _ctx.pipeline.send(_post("/player-auth/splattervault/activation", _game_body(), false), "")
+	if not flow.stop_code.is_empty():
+		return _activation_stopped(flow)
+	start = _ctx.pipeline.require_object(start)
+	if not start.ok:
+		return start
+	var answer: Dictionary = start.data
+	var device_code := Util.str_of(answer, "deviceCode")
+	var user_code := Util.str_of(answer, "userCode")
+	if device_code.is_empty() or user_code.is_empty():
+		return SVResult.new(false, null, SVError.new(start.status, SVError.INVALID_RESPONSE, "The answer had no code."))
+	var lifetime := Util.num_of(answer, "expiresIn", _ACTIVATION_DEFAULT_LIFETIME)
+	if not is_finite(lifetime) or lifetime <= 0.0:
+		lifetime = _ACTIVATION_DEFAULT_LIFETIME
+	var interval := _activation_interval(Util.num_of(answer, "interval", ACTIVATION_DEFAULT_INTERVAL))
+	# Counted on this device's clock from when the start was sent: it ends a little before the API's own expiry.
+	var deadline: float = float(begun["mono"]) + lifetime
+	# Checked again here: the object that shows the code may have been freed while the start was on its way.
+	if not on_code.is_valid():
+		return SVResult.new(false, null, SVError.new(0, SVError.CANCELLED, "on_code's object was freed before the code could be shown."))
+	on_code.call({
+		"user_code": user_code,
+		"verification_uri": Util.str_of(answer, "verificationUri"),
+		"verification_uri_complete": Util.str_of(answer, "verificationUriComplete"),
+		"expires_in": lifetime,
+		"expires_at": float(begun["wall"]) + lifetime,
+		"interval": interval,
+	})
+	var body := _game_body()
+	body["deviceCode"] = device_code
+	var wait := interval
+	# Polls in a row that got no answer (or 408, 429, 5xx): the wait doubles with each.
+	var unanswered := 0
+	while true:
+		var left: float = deadline - float(_ctx.clock.mono())
+		if wait >= left:
+			# A poll at (or after) the code's end could only be answered slow_down: wait for the end, send nothing.
+			await _activation_wait(flow, maxf(left, 0.0))
+			if not flow.stop_code.is_empty():
+				return _activation_stopped(flow)
+			return SVResult.new(false, null, SVError.new(0, "expired_token", "The code ran out before the player approved it. Start again."))
+		await _activation_wait(flow, wait)
+		if not flow.stop_code.is_empty():
+			return _activation_stopped(flow)
+		if float(_ctx.clock.mono()) >= deadline:
+			return SVResult.new(false, null, SVError.new(0, "expired_token", "The code ran out before the player approved it. Start again."))
+		# Never re-sent by the pipeline: this loop polls again at its own pace.
+		var started := _stamp()
+		var r: SVResult = await _ctx.pipeline.send(_post("/player-auth/splattervault/activation/poll", body, false), "")
+		if not flow.stop_code.is_empty():
+			# Stopped while this poll was on its way (the caller was answered then).
+			if r.ok and typeof(r.data) == TYPE_DICTIONARY:
+				# Approved meanwhile, but nobody here will use it: that sign-in is ended on the server.
+				var unused := Util.str_of(r.data, "refreshToken")
+				if not unused.is_empty():
+					_sign_out_quietly(unused)
+			return _activation_stopped(flow)
+		if r.ok:
+			# Taken like any game sign-in, the session count moving NOW (not when the flow started: renewals of the
+			# player signed in meanwhile stayed valid) so a renewal still on its way is dropped.
+			if _activation == flow:
+				_activation = null
+			var epoch := _begin_sign_in()
+			return _accept_answer(r, SPLATTERVAULT, false, started, epoch)
+		var e: SVError = r.error
+		if e.is_code("authorization_pending"):
+			unanswered = 0
+			wait = interval
+			continue
+		if e.is_code("slow_down"):
+			# RFC 8628: 5 s more for this and every later poll; the API names the interval it now expects (it also
+			# grew when an earlier slow_down was lost on the way): the longer of the two.
+			unanswered = 0
+			interval = _activation_interval(maxf(interval + _ACTIVATION_SLOW_DOWN_STEP, e.interval))
+			wait = interval
+			continue
+		if e.is_transient():
+			# No answer, 408, 429 or 5xx: the player may still approve. Back off (RFC 8628 section 3.5), never sooner
+			# than Retry-After. A lost answer of an APPROVED poll cannot be fetched again: the next poll then answers
+			# expired_token.
+			unanswered += 1
+			var backoff := minf(_ACTIVATION_MAX_BACKOFF, maxf(interval, ACTIVATION_DEFAULT_INTERVAL) * pow(2.0, mini(unanswered, 4)))
+			wait = maxf(interval, backoff)
+			if e.has_retry_after():
+				wait = maxf(wait, e.retry_after)
+			continue
+		return r
+	return SVResult.new(false, null, SVError.new(0, SVError.NETWORK_ERROR, ""))
+
+
+## Waits [param seconds] on the SDK's clock in short steps, so a stopped flow lets go within a moment.
+func _activation_wait(flow: _Activation, seconds: float) -> void:
+	var until: float = float(_ctx.clock.mono()) + seconds
+	# Bounded: a clock that does not move (no SceneTree to wait on) never makes this spin.
+	var steps := int(seconds / _ACTIVATION_WAIT_SLICE) + 2
+	while steps > 0 and flow.stop_code.is_empty():
+		var left: float = until - float(_ctx.clock.mono())
+		if left <= 0.0:
+			return
+		steps -= 1
+		await _ctx.clock.delay(minf(left, _ACTIVATION_WAIT_SLICE))
+
+
+## Ends the running sign_in_with_splattervault() with [param code], if one runs: its caller is answered now.
+func _stop_activation(code: String) -> void:
+	var flow := _activation
+	_activation = null
+	_stop_flow(flow, code)
+
+
+## Ends [param flow] (if it still runs) with [param code]: its caller is answered now, synchronously. Call it after
+## the state change that caused it, so that caller sees the new state.
+func _stop_flow(flow: _Activation, code: String) -> void:
+	if flow != null and flow.stop_code.is_empty():
+		flow.stop_code = code
+		flow.answer(_activation_stopped(flow))
+
+
+static func _activation_stopped(flow: _Activation) -> SVResult:
+	var message := "Cancelled by the game." if flow.stop_code == SVError.CANCELLED else "Another sign-in, a sign-out or a newer call replaced this one."
+	return SVResult.new(false, null, SVError.new(0, flow.stop_code, message))
+
+
+## The API's poll interval, kept within bounds (whole or not).
+static func _activation_interval(seconds: float) -> float:
+	if not is_finite(seconds):
+		return ACTIVATION_DEFAULT_INTERVAL
+	return clampf(seconds, _ACTIVATION_MIN_INTERVAL, _ACTIVATION_MAX_INTERVAL)
 
 
 # ─── guests ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -570,7 +821,8 @@ func get_me() -> SVResult:
 
 ## Erases the player and everything every studio service keeps about them (sign-in links, data in every game, store
 ## balances and items). It cannot be undone. Signs out on this device and forgets what this device kept for that
-## player (its refresh token, its guest secret, its unanswered store changes).
+## player (its refresh token, its guest secret, its unanswered store changes); a [method sign_in_with_splattervault]
+## still waiting ends ([code]superseded[/code]).
 func erase_me() -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -585,6 +837,7 @@ func erase_me() -> SVResult:
 	_forget_erased_player(player_id)
 	if not player_id.is_empty() and get_player_id() == player_id:
 		_clear_session(true)
+		_stop_activation(SVError.SUPERSEDED)
 	return _ok(null)
 
 
@@ -626,9 +879,12 @@ func link_supabase(access_token: String, app_id: String = "") -> SVResult:
 	return await _link(SUPABASE, {"token": access_token}, app_id)
 
 
-## Unlinks a way to sign in: xsolla, meta, steam, playfab, supabase or device (unlinking the device also forgets its
-## secret here, when it is this player's). The email has its own call ([method remove_email]); the studio link
-## cannot be removed by the player. Refused ([code]last_identity[/code]) for the player's only way in.
+## Unlinks a way to sign in: xsolla, meta, steam, playfab, supabase, splattervault or device. Unlinking the device
+## also forgets its secret here, when it is this player's. Unlinking splattervault ends every SplatterVault sign-in of
+## the player (the API's rule; the account's next sign-in makes a new player): when this device's sign-in is one, its
+## refresh token is deleted here too, so it lasts until its player token runs out and then raises
+## [signal sign_in_required]. The email has its own call ([method remove_email]); the studio link cannot be removed by
+## the player. Refused ([code]last_identity[/code]) for the player's only way in.
 func unlink(provider: String) -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -643,6 +899,9 @@ func unlink(provider: String) -> SVResult:
 	var profile := _profile_result(r)
 	if profile.ok and provider == DEVICE:
 		_forget_device_if_owned_by(player_id)
+	if profile.ok and provider == SPLATTERVAULT and not player_id.is_empty() and get_player_id() == player_id and get_method() == SPLATTERVAULT:
+		# The API has just ended this sign-in's refresh token.
+		_delete_refresh_token()
 	return profile
 
 
@@ -689,9 +948,11 @@ func change_email(new_email: String, code: String, current_password: String = ""
 
 
 ## Removes the email (and its password): [param current_password], or for an account without a password
-## [param old_code] from [method request_email_removal_code]. Every email sign-in of the player ends, this device's
-## too. Sent as [code]POST /player-auth/link/email/remove[/code]; an API without that route answers 404 and the same
-## body is sent once as [code]DELETE /player-auth/link/email[/code] (the older form).
+## [param old_code] from [method request_email_removal_code]. The API then ends every refresh-token sign-in of the
+## player (email and SplatterVault), this device's too: its refresh token is deleted here (unless another player
+## signed in on this device meanwhile). Sent as
+## [code]POST /player-auth/link/email/remove[/code]; an API without that route answers 404 and the same body is sent
+## once as [code]DELETE /player-auth/link/email[/code] (the older form).
 func remove_email(current_password: String = "", old_code: String = "") -> SVResult:
 	if not _ctx.configured:
 		return _ctx.not_configured()
@@ -700,12 +961,14 @@ func remove_email(current_password: String = "", old_code: String = "") -> SVRes
 		body["currentPassword"] = current_password
 	if not old_code.is_empty():
 		body["oldCode"] = old_code
+	var player_id := get_player_id()
 	var r: SVResult = await _send_as_player(_post("/player-auth/link/email/remove", body, false))
 	if not r.ok and _is_route_missing(r.error):
 		# Nothing was removed (the route does not exist there): the older API's form, once.
 		r = await _send_as_player({"method": "DELETE", "path": "/player-auth/link/email", "body": body, "safe": false})
 	var profile := _profile_result(r)
-	if profile.ok:
+	# Only while that player is still the one signed in here: another one signed in meanwhile keeps theirs.
+	if profile.ok and not player_id.is_empty() and get_player_id() == player_id:
 		_delete_refresh_token()
 	return profile
 
@@ -825,9 +1088,9 @@ func _token_for_request(expected_player: String = "") -> SVResult:
 				return _player_changed()
 			return renewed
 		if not renewed.ok:
-			# No answer, a busy or failing server, or storage that cannot be read: the current token still works
-			# for a little while, so use it. Any other refusal ends here.
-			var tolerable: bool = renewed.error.is_transient() or renewed.error.status >= 500 or renewed.error.is_code(SVError.STORAGE_UNREADABLE)
+			# No answer, a busy or failing server, storage that cannot be read, or renewals paused by the studio:
+			# the current token still works for a little while, so use it. Any other refusal ends here.
+			var tolerable: bool = renewed.error.is_transient() or renewed.error.status >= 500 or renewed.error.is_code(SVError.STORAGE_UNREADABLE) or renewed.error.is_code(SVError.SIGN_IN_PAUSED)
 			if not tolerable or _is_expired(s):
 				return renewed
 		s = _session
@@ -1095,7 +1358,31 @@ func _refresh_core(refresh_token: String, epoch: int) -> SVResult:
 	spec["timeout"] = _ctx.refresh_timeout
 	var started := _stamp()
 	var r: SVResult = await _ctx.pipeline.send(spec, "")
-	return _accept_answer(r, EMAIL, true, started, epoch)
+	return _accept_answer(r, _refreshed_method(r), true, started, epoch)
+
+
+## The method a refresh answer renews: its token's [code]amr[/code] when that is a method with a refresh token (the API
+## signs the sign-in's own method), else the method of the sign-in being renewed, else email (an older API, which
+## renews email sign-ins only).
+func _refreshed_method(r: SVResult) -> String:
+	if r.ok:
+		var amr := _amr_of(Util.str_of(r.data, "token"))
+		if _REFRESH_METHODS.has(amr):
+			return amr
+	var current := _session.method if _session != null else _last_method
+	if _REFRESH_METHODS.has(current):
+		return current
+	return EMAIL
+
+
+## The first method of a token's [code]amr[/code] claim, or "".
+static func _amr_of(token: String) -> String:
+	var amr = Util.jwt_claims(token).get("amr")
+	if typeof(amr) == TYPE_ARRAY:
+		var amr_list: Array = amr
+		if amr_list.size() > 0 and typeof(amr_list[0]) == TYPE_STRING:
+			return str(amr_list[0])
+	return ""
 
 
 ## Takes a sign-in answer: the refresh token and the device secret are saved BEFORE the new player token is used;
@@ -1253,10 +1540,15 @@ func _is_renewable_quiet(s: _Session) -> bool:
 
 
 ## A game sign-in starts a new session count before it sends anything: renewals and restores still on their way are
-## then dropped, and of two sign-ins the last one started wins.
+## then dropped, and of two sign-ins the last one started wins (a sign_in_with_splattervault() still waiting ends;
+## its own accepted answer starts the count only once approved).
 func _begin_sign_in() -> int:
 	_epoch += 1
-	return _epoch
+	var epoch := _epoch
+	# After the count moved: the waiting call's caller resumes inside this, and a sign-in it starts then is the later
+	# one (this one's answer is then dropped).
+	_stop_activation(SVError.SUPERSEDED)
+	return epoch
 
 
 func _set_session(s: _Session) -> void:
@@ -1353,8 +1645,9 @@ func _get_refresh_record() -> SVResult:
 
 
 ## The stored refresh token when it is THIS player's: the signed-in player's ([param session]), or with no session
-## the player of the last sign-in when that was an email sign-in. Anything else is a leftover (another player's, one
-## whose delete failed, one without a player): never used, and deleted again. data: the token or "".
+## the player of the last sign-in when that was an email or SplatterVault-account sign-in. Anything else is a leftover
+## (another player's, one whose delete failed, one without a player): never used, and deleted again. data: the token
+## or "".
 func _usable_refresh_token(session: _Session, last) -> SVResult:
 	var rec := _get_refresh_record()
 	if not rec.ok:
@@ -1370,7 +1663,7 @@ func _usable_refresh_token(session: _Session, last) -> SVResult:
 			if not lr.ok:
 				return lr
 			last = lr.data
-		if Util.str_of(last, "method") == EMAIL:
+		if _REFRESH_METHODS.has(Util.str_of(last, "method")):
 			expected = Util.str_of(last, "player")
 	if not expected.is_empty() and Util.str_of(rec.data, "player") == expected:
 		return _ok(Util.str_of(rec.data, "token"))
@@ -1412,7 +1705,7 @@ func _delete_refresh_token_if(sent: String) -> void:
 	_delete_refresh_token()
 
 
-## Forgets the stored email sign-in, and ends it on the server in the background.
+## Forgets the stored email or SplatterVault-account sign-in, and ends it on the server in the background.
 func _drop_refresh_token(sign_out_on_server: bool) -> void:
 	var rec := _get_refresh_record()
 	if not rec.ok:

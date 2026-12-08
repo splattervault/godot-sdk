@@ -3,6 +3,58 @@
 All notable changes to the SplatterVault Godot add-on. Versions follow [Semantic Versioning](https://semver.org/);
 0.x releases are previews and may change their API.
 
+## Unreleased
+
+**Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 and 4.7.2 (headless, official Linux builds): 130 unit
+tests (23 new for Sign in with SplatterVault) and both integration runs against the vendored mock 0.2.2, which answers
+as the API's code does (the new flow approved, slowed down, declined, expired, cancelled, renewed, and restored in the
+second run), no script errors. Not yet run against a deployed API.
+
+### Added
+
+- **Sign in with SplatterVault** (the device flow): `SplatterVault.auth.sign_in_with_splattervault(on_code)` asks the
+  API for a code (`POST /player-auth/splattervault/activation`), hands `{ user_code, verification_uri,
+  verification_uri_complete, expires_in, expires_at, interval }` to `on_code` for the game to show, then polls
+  `POST /player-auth/splattervault/activation/poll` until the player approves on the website, declines
+  (`access_denied`) or the code runs out (`expired_token`). Polling follows the rules shared with the Unity and Unreal
+  SDKs: the API's interval (5 s); after `slow_down` 5 s more from then on, or the longer interval the answer names
+  (`SplatterVaultError.interval`, new); after no answer, 408, 429 or 5xx a wait that doubles with each failure in a row
+  (10, 20, 40, then at most 60 s, never shorter than the interval, never sooner than Retry-After); and no poll that
+  would land at the code's end (it could only be answered `slow_down`): `expired_token` with status 0 then.
+  `cancel_splattervault_sign_in()` answers the call `cancelled` at once, also while a request is on its way (its
+  answer is not used; an approval it brings is ended on the server); another sign-in, a sign-out, an erase or a newer
+  call ends it at once (`superseded`), a sign-in the API ends does not. `on_code` is checked again before it is called:
+  when its object was freed meanwhile the call answers `cancelled`. The approved
+  answer is taken like an email sign-in: method `splattervault`, refresh token stored with its player, renewable,
+  restored by `restore()`. The session count moves when the answer is accepted, not when the code is shown, so the
+  current player's renewals during the wait are kept. The device code stays in memory (never logged, stored or
+  handed to the game). New constants `SplatterVaultAuth.SPLATTERVAULT`, `SplatterVaultError.CANCELLED`.
+
+### Changed
+
+- Refresh tokens are no longer email-only: a refresh answer keeps the method its token names (`amr`: `email` or
+  `splattervault`), `restore()` restores either, and the stored refresh token's owner check with no session accepts
+  either. Email and guest sign-ins behave exactly as before.
+- `unlink("splattervault")` is sent like any other provider (the API refuses only the player's last way in): the API
+  ends every SplatterVault sign-in of the player, and when this device is signed in with it the SDK deletes its refresh
+  token at once. `remove_email()`'s documentation now says what the API does: every refresh-token sign-in of the player
+  ends (SplatterVault ones too), and the token is deleted here, while that player is still the one signed in (a
+  player who signed in during the request keeps theirs).
+- A waiting `sign_in_with_splattervault()` is stopped after the change that stops it (a newer call is registered
+  first; a sign-in, sign-out, erase or `configure()` has moved the session first), so a handler that starts the sign-in
+  again when it gets `superseded` starts the one that runs, and that one can be cancelled.
+- `sign_in_paused` (`SplatterVaultError.SIGN_IN_PAUSED`, 403): the API's answer to renewing a SplatterVault sign-in
+  while the studio has Sign in with SplatterVault switched off. Not final: `refresh()` and `restore()` answer it and keep
+  the refresh token, a request made before the token runs out still goes through with it, nobody is signed out and
+  `sign_in_required` is not emitted; the same refresh token renews once it is switched back on.
+- The vendored API mock (`tools/sdk-mock`, now 0.2.2, the same files as the other SDKs') serves the device flow and the authorization-code route
+  (`POST /player-auth/splattervault/activation`, `/activation/poll`, `/token`) with the controls
+  `/__mock/activation/approve|deny|expire`, `GET /__mock/activation`, `/__mock/authorize`,
+  `/__mock/splattervault/disconnect`, `providers.splattervault` false / true in `/__mock/config` to pause and resume
+  renewals (403 `sign_in_paused`, the sign-in kept), an `activationInterval` config switch and `--activation-interval` /
+  `--activation-ttl`; refresh families keep their method; it answers as the API's code does (a declined code says so first, `slow_down` also for an approved code and without moving the poll clock, an approval that can no longer sign in is declined, the code exchange wants exactly the redirect URI the code was made for), and a disconnect, an unlink of `splattervault` or an erase end what the account gave the player. It also gains the
+  0.1.1 region areas (`GET /regions/areas`). Its `studio-api.json` is the API's generated description.
+
 ## 0.1.0 (preview) - unreleased
 
 **Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 (the floor) and 4.7.2 (headless, official Linux builds): 107 unit tests, and both integration runs against the vendored API mock (`tools/sdk-mock`), with no script errors; the demo project opens with the plugin and autoload enabled. Not yet run: a real Quest (Meta) or Steam sign-in, and exported builds.
