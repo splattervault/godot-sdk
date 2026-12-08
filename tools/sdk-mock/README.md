@@ -7,7 +7,8 @@
 
 A local, stateful, dependency-free (Node 18+, ESM, `node:http`) mock of the **player-facing** studio API: every
 operation of the API description tagged `Player sign-in`, `Player data` or `Store` that a game client may call
-(`playerToken` or no credential), and the public region areas (`GET /regions/areas`), mounted under `/rest`. Where the API reference leaves a behaviour open, the mock
+(`playerToken` or no credential), the public region areas (`GET /regions/areas`) and the keyed player areas
+(`POST /regions/player-areas`), mounted under `/rest`. Where the API reference leaves a behaviour open, the mock
 does what the real API does; the differences are listed below.
 
 From the repository root (in the Unity SDK the folder is `Tools~/sdk-mock`, which Unity does not import):
@@ -35,7 +36,7 @@ node tools/sdk-mock/selftest.mjs [--verbose] [--spec <file>]   # honesty check: 
   write / read / conflict / limits → game and public data with ETag/304 → catalog/304 → purchase / replay /
   idempotency conflict / price mismatch / insufficient funds / bundle / durable → consume by instance and by SKU →
   history paging → Meta sign-in and purchase sync → every switch → region areas (no key, a game with a key,
-  pools, 304, 400) → faults (503 + Retry-After, dropped socket +
+  pools, 304, 400) → player areas (no key, placed and unplaced rows, area spellings, 400s) → faults (503 + Retry-After, dropped socket +
   replay, expired token, raw HTML 502, 429) → expire-tokens → sign-out → erase → Sign in with SplatterVault (start,
   pending, slow_down twice without moving the poll clock, slow_down of an approved code, approve / deny / expire,
   answered once, malformed and unknown codes, refresh and its grace replay keep `amr` splattervault also with email off,
@@ -103,6 +104,13 @@ Store: `GET /store/catalog`, `GET /store/me`, `GET /store/me/history`, `POST /st
 Regions (public): `GET /regions/areas` (`gameKey`, `for=sessions|pools`; `Cache-Control: private, max-age=300`; a bad
 `for` is 400 `{ name: "BAD_REQUEST", message }`; with `--rate-limits`, 120 a minute per address, then the API's
 `429 { success: false, error }` with `X-RateLimit-*` and no `Retry-After`).
+
+Regions (keyed): `POST /regions/player-areas` (any `X-API-Key` or `Authorization` header counts as signed in; none is
+401). It reads `areas` as the API does (`US_EAST`, `us east` and `us-east` are the same area; one listed twice is
+400) and answers each address in request order. The mock has no GeoIP and **does not compute distance**: it places
+`203.0.113.x` in `us-east` (US) and `198.51.100.x` in `europe` (DE). A placed address is always `located: true`: its
+own area when listed, else the first listed area (the API answers the nearest listed one), with that area's first
+region. Any other address is not placed: `located: false`, the first listed area, `region` and `countryCode` null.
 
 **Not served** (404 `not_found`): every studio-backend operation (`orgApiKey`: `/player-auth/studio*`,
 `/store/studio/*`, `/studio-data/*`) and the platform operations (sessions, billing, server pools, and the other
@@ -246,3 +254,6 @@ Faults: `POST /__mock/fault` with
 - Every other `/rest` path is 404 `not_found` (the API serves its platform routes there).
 - `GET /regions/areas` checks no API key (any `X-API-Key` counts as the test studio's; the API refuses an invalid
   one) and models one game's Vultr city; the API lists each game's own.
+- `POST /regions/player-areas` checks no key or token either, accepts any address string (the API refuses one that
+  is not IPv4 or IPv6), places only the two test ranges above, and computes no distance: a placed address whose own
+  area is not listed gets the first listed area, where the API gives the nearest listed one.

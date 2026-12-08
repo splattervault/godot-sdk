@@ -13,7 +13,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 
-export const MOCK_VERSION = "0.2.2";
+export const MOCK_VERSION = "0.3.0";
 
 // ---------------------------------------------------------------------------------------------------------------
 // Fixed test fixtures
@@ -1301,6 +1301,47 @@ export function createMock(options = {}) {
       (g === TEST.gameKey || g === String(TEST.gameId));
     const areas = REGION_AREAS.map((a) => ({ id: a.id, label: a.label, regions: [...a.regions, ...(ownGame ? TEST_GAME_AREA_REGIONS[a.id] ?? [] : [])] }));
     return { status: 200, headers: { "Cache-Control": "private, max-age=300" }, body: { areas } };
+  });
+
+  // POST /regions/player-areas (keyed): places each address in one of the listed areas. The mock has no GeoIP and
+  // computes no distance. It places 203.0.113.x in "us-east" (US) and 198.51.100.x in "europe" (DE); any other address
+  // is not placed. Like the API, a placed address is always located: its own area when listed, else (where the API
+  // answers the nearest listed area) the first listed area. The region is the chosen area's first region. An unplaced
+  // address gets the first listed area with a null region and countryCode. Areas are read as the API reads them (any
+  // letter case, spaces or underscores for the dashes; answered canonical), and one listed twice is a 400. Refusals
+  // are the platform's shape.
+  route("POST", "/rest/regions/player-areas", (ctx) => {
+    const bad = (message) => ({ status: 400, body: { name: "BAD_REQUEST", message, status: 400 } });
+    if (ctx.headers["x-api-key"] === undefined && ctx.headers["authorization"] === undefined) {
+      return { status: 401, body: { name: "UNAUTHORIZED", message: "Sign in or send an API key.", status: 401 } };
+    }
+    const b = ctx.body;
+    if (!b || typeof b !== "object" || !Array.isArray(b.playerIps) || b.playerIps.length < 1 || b.playerIps.length > 100 ||
+      !b.playerIps.every((x) => typeof x === "string")) return bad("playerIps must be 1 to 100 address strings");
+    const ids = REGION_AREAS.map((a) => a.id);
+    // The API's parseAreaId: "US_EAST", "us east" and "us-east" are the same area.
+    const areaId = (v) => (typeof v === "string" ? ids.find((id) => id === v.trim().toLowerCase().replace(/[\s_]+/g, "-")) ?? null : null);
+    let areas = ids;
+    if (b.areas !== undefined && b.areas !== null) {
+      if (!Array.isArray(b.areas)) return bad("areas must be an array of area ids");
+      if (b.areas.length === 0) return bad("areas must list at least one area");
+      areas = [];
+      for (const [i, raw] of b.areas.entries()) {
+        const id = areaId(raw);
+        if (!id) return bad(`areas[${i}] is not an area; one of: ${ids.join(", ")}`);
+        if (areas.includes(id)) return bad(`areas lists ${id} twice`);
+        areas.push(id);
+      }
+    }
+    const firstRegion = (id) => REGION_AREAS.find((a) => a.id === id).regions[0];
+    const players = b.playerIps.map((ip) => {
+      const spot = ip.startsWith("203.0.113.") ? { area: "us-east", countryCode: "US" }
+        : ip.startsWith("198.51.100.") ? { area: "europe", countryCode: "DE" } : undefined;
+      if (!spot) return { ip, located: false, area: areas[0], region: null, countryCode: null };
+      const area = areas.includes(spot.area) ? spot.area : areas[0];
+      return { ip, located: true, area, region: firstRegion(area), countryCode: spot.countryCode };
+    });
+    return { status: 200, body: { players } };
   });
 
   // ---- Store -----------------------------------------------------------------------------------------------------

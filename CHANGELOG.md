@@ -6,7 +6,7 @@ All notable changes to the SplatterVault Godot add-on. Versions follow [Semantic
 ## Unreleased
 
 **Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 and 4.7.2 (headless, official Linux builds): 130 unit
-tests (23 new for Sign in with SplatterVault) and both integration runs against the vendored mock 0.2.2, which answers
+tests (23 new for Sign in with SplatterVault) and both integration runs against the vendored mock 0.3.0, which answers
 as the API's code does (the new flow approved, slowed down, declined, expired, cancelled, renewed, and restored in the
 second run), no script errors. Not yet run against a deployed API.
 
@@ -47,13 +47,14 @@ second run), no script errors. Not yet run against a deployed API.
   while the studio has Sign in with SplatterVault switched off. Not final: `refresh()` and `restore()` answer it and keep
   the refresh token, a request made before the token runs out still goes through with it, nobody is signed out and
   `sign_in_required` is not emitted; the same refresh token renews once it is switched back on.
-- The vendored API mock (`tools/sdk-mock`, now 0.2.2, the same files as the other SDKs') serves the device flow and the authorization-code route
+- The vendored API mock (`tools/sdk-mock`, now 0.3.0, the same files as the other SDKs') serves the device flow and the authorization-code route
   (`POST /player-auth/splattervault/activation`, `/activation/poll`, `/token`) with the controls
   `/__mock/activation/approve|deny|expire`, `GET /__mock/activation`, `/__mock/authorize`,
   `/__mock/splattervault/disconnect`, `providers.splattervault` false / true in `/__mock/config` to pause and resume
   renewals (403 `sign_in_paused`, the sign-in kept), an `activationInterval` config switch and `--activation-interval` /
   `--activation-ttl`; refresh families keep their method; it answers as the API's code does (a declined code says so first, `slow_down` also for an approved code and without moving the poll clock, an approval that can no longer sign in is declined, the code exchange wants exactly the redirect URI the code was made for), and a disconnect, an unlink of `splattervault` or an erase end what the account gave the player. It also gains the
-  0.1.1 region areas (`GET /regions/areas`). Its `studio-api.json` is the API's generated description.
+  region areas (`GET /regions/areas`) and player areas (`POST /regions/player-areas`) of the other SDKs' copies. Its
+  `studio-api.json` is the API's generated description (both player areas and the Sign in with SplatterVault routes).
 
 ## 0.1.0 (preview) - unreleased
 

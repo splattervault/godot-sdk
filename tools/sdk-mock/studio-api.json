@@ -3,7 +3,7 @@
   "info": {
     "version": "1.0.0",
     "title": "SplatterVault Studio API",
-    "description": "The routes your game and your backend call: player sign-in (platform proofs, SplatterVault email accounts and guests), player data (each player's saved data and the game's data), the store (virtual currencies, items, purchases), the game-server session, server pool and billing routes the Unity SDK and `@splattervault/server` call (the Unity SDK's account sign-in routes are in the full reference at `/docs`), and the public region ranking (`POST /regions/nearest`) and region areas (`GET /regions/areas`).\n\n**Credentials.** The game client sends a player token from a sign-in (`Authorization: Bearer <player token>`, about an hour; refresh or sign in again). Your backend sends an organization API key (`X-API-Key: sv_org_...`) holding the route's permission: never put one in a game build. Sign-in exchanges, the public keys, a game's public data, the region ranking and the region areas need no credential. Each operation lists what it accepts.\n\n**Errors.** Studio routes (`/player-auth`, `/player-data`, `/studio-data`, `/store`) refuse with `{ \"error\": \"<code>\", \"message\": \"<sentence>\" }` (some refusals add `details`, see StudioError): key your handling on `error`, show `message`. Each response lists the codes it may carry; the set is open, so handle an unknown code by its HTTP status. On a studio route every 429 carries `Retry-After`, and so does a 503 `data_busy`. Every answer of a studio route is `Cache-Control: no-store` unless it says otherwise. The game-server session, server pool and billing routes refuse in the platform's own shape, with no stable code (PlatformError), and never answer 429. The public `POST /regions/nearest` and `GET /regions/areas` are each limited to 120 requests a minute per calling address: their 429 is `{ \"success\": false, \"error\": \"<sentence>\" }` with `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (Unix time in seconds, when the window ends) and no `Retry-After`; their other refusals are PlatformError.\n\nCodes any studio route may answer, listed on each route by name: `unauthorized` (401, an `X-API-Key` was sent that is not a valid key), `banned` (403, the address or account is banned from SplatterVault; `details` holds its `type` and `scopes`), `forbidden` (403, on a change: a browser sent a website sign-in cookie without the CSRF header; send no cookies), `bad_request` (400: the body is not JSON, not sent as `application/json`, not a JSON object, or larger than its route's cap, never 413: 16 KiB on `/player-auth` (1 MiB for the player import), 64 KiB on `/player-data`, 2 MiB on `/studio-data` (8 MiB for its import), 64 KiB on `/store` (5 MiB for its imports)), `internal_error` (500, try again later) and `not_found` (404, no such route). Player routes add `token_invalid`, `token_expired` and `player_deleted` (401: sign in again), `rate_limited` (429, 60 requests a minute per player, whatever the token or game) and `player_sign_in_disabled` (503).\n\n**Caching.** Every GET answer carries a weak `ETag`: send it back as `If-None-Match` for a 304 with no body while nothing changed. Send `Cache-Control: max-age=0` with it, not `no-cache`: a request that says no-cache always gets the full answer, and Node's fetch adds `Cache-Control: no-cache` to any request with `If-None-Match` unless you set Cache-Control yourself.\n\n**Request ids.** Every answer carries `x-request-id`: the one you sent, else one the server made. Quote it when reporting a problem.\n\n**Changes.** Store changes take an `Idempotency-Key` header: send the same key and request again to retry safely. `idempotency_conflict` (409) means the key came with a different request, or while the first request with it was still being written: re-sending the identical request after a short wait is safe.",
+    "description": "The routes your game and your backend call: player sign-in (platform proofs, SplatterVault email accounts and guests), player data (each player's saved data and the game's data), the store (virtual currencies, items, purchases), the game-server session, server pool and billing routes the Unity SDK and `@splattervault/server` call (the Unity SDK's account sign-in routes are in the full reference at `/docs`), the public region ranking (`POST /regions/nearest`) and region areas (`GET /regions/areas`), and the player placement (`POST /regions/player-areas`, your API key).\n\n**Credentials.** The game client sends a player token from a sign-in (`Authorization: Bearer <player token>`, about an hour; refresh or sign in again). Your backend sends an organization API key (`X-API-Key: sv_org_...`) holding the route's permission: never put one in a game build. Sign-in exchanges, the public keys, a game's public data, the region ranking and the region areas need no credential. Each operation lists what it accepts.\n\n**Errors.** Studio routes (`/player-auth`, `/player-data`, `/studio-data`, `/store`) refuse with `{ \"error\": \"<code>\", \"message\": \"<sentence>\" }` (some refusals add `details`, see StudioError): key your handling on `error`, show `message`. Each response lists the codes it may carry; the set is open, so handle an unknown code by its HTTP status. On a studio route every 429 carries `Retry-After`, and so does a 503 `data_busy`. Every answer of a studio route is `Cache-Control: no-store` unless it says otherwise. The game-server session, server pool and billing routes refuse in the platform's own shape, with no stable code (PlatformError), and never answer 429. The public `POST /regions/nearest` and `GET /regions/areas` are each limited to 120 requests a minute per calling address: their 429 is `{ \"success\": false, \"error\": \"<sentence>\" }` with `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (Unix time in seconds, when the window ends) and no `Retry-After`; their other refusals are PlatformError. `POST /regions/player-areas` (signed in) is limited to 500 requests a minute per caller instead (one limit per person, one per organization API key's organization, from any address), with the same 429.\n\nCodes any studio route may answer, listed on each route by name: `unauthorized` (401, an `X-API-Key` was sent that is not a valid key), `banned` (403, the address or account is banned from SplatterVault; `details` holds its `type` and `scopes`), `forbidden` (403, on a change: a browser sent a website sign-in cookie without the CSRF header; send no cookies), `bad_request` (400: the body is not JSON, not sent as `application/json`, not a JSON object, or larger than its route's cap, never 413: 16 KiB on `/player-auth` (1 MiB for the player import), 64 KiB on `/player-data`, 2 MiB on `/studio-data` (8 MiB for its import), 64 KiB on `/store` (5 MiB for its imports)), `internal_error` (500, try again later) and `not_found` (404, no such route). Player routes add `token_invalid`, `token_expired` and `player_deleted` (401: sign in again), `rate_limited` (429, 60 requests a minute per player, whatever the token or game) and `player_sign_in_disabled` (503).\n\n**Caching.** Every GET answer carries a weak `ETag`: send it back as `If-None-Match` for a 304 with no body while nothing changed. Send `Cache-Control: max-age=0` with it, not `no-cache`: a request that says no-cache always gets the full answer, and Node's fetch adds `Cache-Control: no-cache` to any request with `If-None-Match` unless you set Cache-Control yourself.\n\n**Request ids.** Every answer carries `x-request-id`: the one you sent, else one the server made. Quote it when reporting a problem.\n\n**Changes.** Store changes take an `Idempotency-Key` header: send the same key and request again to retry safely. `idempotency_conflict` (409) means the key came with a different request, or while the first request with it was still being written: re-sending the identical request after a short wait is safe.",
     "contact": {
       "name": "SplatterVault",
       "url": "https://splattervault.com/developers"
@@ -4269,6 +4269,87 @@
               "example": "NYC3"
             },
             "description": "The region codes the area may use, in its own order (the order used when no player can be placed). A session or a pool server of this area always runs in one of them."
+          }
+        }
+      },
+      "PlayerAreasRequest": {
+        "type": "object",
+        "required": [
+          "playerIps"
+        ],
+        "properties": {
+          "playerIps": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "example": "198.51.100.23"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "The players' public addresses (IPv4 or IPv6), 1 to 100; never stored or logged. Duplicates are answered one entry each. An address that is not IPv4 or IPv6 is 400."
+          },
+          "areas": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "example": "us-east"
+            },
+            "minItems": 1,
+            "maxItems": 7,
+            "description": "The areas to choose from (area ids from GET /regions/areas, any spelling such as us-east or US East), no duplicates. Left out: every area. A player is placed in the nearest of these; one GeoIP cannot place gets the first listed."
+          }
+        }
+      },
+      "PlayerArea": {
+        "type": "object",
+        "required": [
+          "ip",
+          "located",
+          "area",
+          "region",
+          "countryCode"
+        ],
+        "properties": {
+          "ip": {
+            "type": "string",
+            "description": "The address as sent, trimmed of surrounding spaces.",
+            "example": "198.51.100.23"
+          },
+          "located": {
+            "type": "boolean",
+            "description": "False when GeoIP could not place the address: area is then the first listed area and region is null."
+          },
+          "area": {
+            "type": "string",
+            "description": "The queue area for this player: an area id, to send as region on session create.",
+            "example": "us-east"
+          },
+          "region": {
+            "type": "string",
+            "description": "The area's nearest member region to the player, or null when the address was not placed.",
+            "nullable": true,
+            "example": "NYC3"
+          },
+          "countryCode": {
+            "type": "string",
+            "description": "The address's country (ISO 3166-1 alpha-2) when placed, else null. Never city or coordinates.",
+            "nullable": true,
+            "example": "US"
+          }
+        }
+      },
+      "PlayerAreasAnswer": {
+        "type": "object",
+        "required": [
+          "players"
+        ],
+        "properties": {
+          "players": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlayerArea"
+            },
+            "description": "One entry per address sent, in request order."
           }
         }
       },
@@ -14427,6 +14508,133 @@
         ]
       }
     },
+    "/regions/player-areas": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlayerAreasAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "playerIps is not an array of 1 to 100 IPv4 or IPv6 addresses, or areas is not 1 to 7 distinct area ids.",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in, or the credential is not valid",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed. A platform ban answers PlatformBanRefusal (banned: true) instead.",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/PlatformError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PlatformBanRefusal"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server error",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Places each player in a queue area: send the players' addresses (playerIps) and the areas you run servers in (areas, default every area), get one entry per address in request order: the nearest listed area, its nearest region, and the country. Queue players by area, then start the session with region set to the area's id (sessions.createCredit and the like) for the players who share it. Needs a signed-in caller (a website sign-in, a personal API key or an organization API key), no permission. Rate limited to 500 requests a minute per caller (one limit per person, one per organization API key's organization, from any address), at most 100 addresses a call: one call per player caps a matchmaker at about 8 lookups a second, so batch up to 100 addresses a call. An address GeoIP cannot place answers located false, the first listed area (us-east when none are listed) and region and countryCode null. Addresses are never stored or logged. A 400 never repeats a submitted value. Each area you queue by needs a server pool in it for fast starts.",
+        "summary": "Place each player in a queue area: { playerIps, areas? } (IPv4/IPv6, at most 100)",
+        "operationId": "regions.playerAreas",
+        "tags": [
+          "Regions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlayerAreasRequest"
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "websiteSession": []
+          },
+          {
+            "personalApiKey": []
+          },
+          {
+            "orgApiKey": []
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "Shell",
+            "label": "curl",
+            "source": "# Needs @splattervault/server 0.4.0 or the Unity SDK 4.0.0-preview.4: client.GetPlayerAreasAsync(playerIps, areas) and client.GetPlayerAreaAsync(ip, areas). At most 100 addresses; none is stored. Each player gets the nearest listed area (the first listed when GeoIP cannot place the address).\ncurl -X POST 'https://splattervault.com/rest/regions/player-areas' \\\n  -H \"X-API-Key: $SV_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"playerIps\":[\"198.51.100.23\",\"203.0.113.54\"],\"areas\":[\"us-east\",\"europe\"]}'"
+          },
+          {
+            "lang": "TypeScript",
+            "label": "TypeScript (@splattervault/server)",
+            "source": "// POST /regions/player-areas with @splattervault/server 0.2 (preview), Node.js 20+, on your backend only: never in a game build.\nimport { SplatterVault } from \"@splattervault/server\";\n\nconst sv = new SplatterVault({ apiKey: process.env.SV_API_KEY }); // an organization key, from your server's secrets\n// sv.regions.playerAreas and sv.regions.playerArea: @splattervault/server 0.4.0 or later.\n// Your match server knows the players' addresses; none is stored.\nconst { players } = await sv.regions.playerAreas([\"198.51.100.23\", \"203.0.113.54\"], { areas: [\"us-east\", \"europe\"] });\n// players[0]: { ip, located, area, region, countryCode }; area is what to send as region on session create.\nconst one = await sv.regions.playerArea(\"198.51.100.23\", { areas: [\"us-east\", \"europe\"] }); // a single player"
+          }
+        ]
+      }
+    },
     "/regions/areas": {
       "get": {
         "responses": {
@@ -23007,7 +23215,7 @@
     },
     {
       "name": "Regions",
-      "description": "Where servers can run. GET /regions/areas lists the areas (such as us-east) a session's or a pool's region may name for the best available region inside them. POST /regions/nearest picks the region for a group of players before you start a session or claim a pool server (region AUTO on session create does the same). Public and rate limited per calling address; for a private game's own regions, GET /regions/areas needs your API key with gameKey."
+      "description": "Where servers can run. GET /regions/areas lists the areas (such as us-east) a session's or a pool's region may name for the best available region inside them. POST /regions/nearest picks the region for a group of players before you start a session or claim a pool server (region AUTO on session create does the same). Both are public and rate limited per calling address; for a private game's own regions, GET /regions/areas needs your API key with gameKey. POST /regions/player-areas (your API key, 500 a minute per caller, not per address) places each player in the nearest of the areas you list, to queue players by area before starting a session there."
     },
     {
       "name": "Store",
