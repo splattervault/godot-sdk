@@ -3,6 +3,11 @@
 All notable changes to the SplatterVault Godot add-on. Versions follow [Semantic Versioning](https://semver.org/);
 0.x releases are previews and may change their API.
 
+## 0.1.1 (preview) - 2026-12-20
+
+- A README inside `addons/splattervault/` (what the add-on does, the game id, no API key in the game, quick start), for
+  the Godot Asset Store package. No code changes.
+
 ## 0.1.0 (preview) - 2026-12-08
 
 First tagged release. **Tested in the engine:** `test/run.sh` passes on Godot 4.2.2 (the floor) and 4.7.2 (headless,

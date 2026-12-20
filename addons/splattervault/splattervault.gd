@@ -17,7 +17,7 @@ extends Node
 ## [/codeblock]
 
 ## This SDK's version.
-const VERSION := "0.1.0"
+const VERSION := "0.1.1"
 ## The production API, [code]/rest[/code] included.
 const DEFAULT_BASE_URL := "https://splattervault.com/rest"
 

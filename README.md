@@ -3,7 +3,7 @@
 SplatterVault's studio services for Godot game clients, as a pure GDScript add-on: player sign-in and accounts,
 player data, and an in-game store with virtual currencies.
 
-> **0.1.0 preview.** The test suite (`test/run.sh`) passes on Godot 4.2.2 and 4.7.2, unit and integration tests against the API mock. Real Meta Quest and Steam sign-ins and exported builds are not tested yet. Expect fixes in 0.1.x.
+> **0.1.1 preview.** The test suite (`test/run.sh`) passes on Godot 4.2.2 and 4.7.2, unit and integration tests against the API mock. Real Meta Quest and Steam sign-ins and exported builds are not tested yet. Expect fixes in 0.1.x.
 
 - **Engine:** Godot 4.2 or newer, the standard build (GDScript only: no GDExtension, no C#, no .NET build needed).
 - **Platforms:** Windows, macOS, Linux and Android, Meta Quest included. iOS should work but is untested. Web exports

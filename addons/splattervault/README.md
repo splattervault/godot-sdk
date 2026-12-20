@@ -3,7 +3,7 @@
 SplatterVault's studio services for Godot game clients, as a pure GDScript add-on (Godot 4.2 or newer, no
 GDExtension, no C#): player sign-in and accounts, player data, and an in-game store with virtual currencies.
 
-> **0.1.0 preview.** Unit and integration tests pass on Godot 4.2.2 and 4.7.2 against the API mock. Real Meta Quest
+> **0.1.1 preview.** Unit and integration tests pass on Godot 4.2.2 and 4.7.2 against the API mock. Real Meta Quest
 > and Steam sign-ins and exported builds are not tested yet.
 
 ## What it does
