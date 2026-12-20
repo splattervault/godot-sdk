@@ -14,10 +14,11 @@ submit until every box is ticked.** Nothing here has been submitted.
       are corrected to what was actually run.
 - [ ] Remove "not yet run in the engine" from `CHANGELOG.md` and the README once the above passed; set the release
       date.
-- [ ] `node test/lint.mjs` passes.
-- [ ] Version `0.1.0` matches in `addons/splattervault/plugin.cfg`, `SplatterVaultClient.VERSION` and `CHANGELOG.md`.
-- [ ] The public GitHub repository `github.com/splattervault/godot-sdk` exists, with this tree as its first commit,
-      and a tag `v0.1.0`.
+- [x] `node test/lint.mjs` passes. (2026-12-20)
+- [x] Version `0.1.0` matches in `addons/splattervault/plugin.cfg`, `SplatterVaultClient.VERSION` and `CHANGELOG.md`.
+      (2026-12-20)
+- [x] The public GitHub repository `github.com/splattervault/godot-sdk` exists, with this tree as its first commit,
+      and a tag `v0.1.0`. (tag `v0.1.0` = `9e64b073fe3bee156fdc6dce7e7fd9cc326d9172`)
 
 ## What the Asset Library needs
 
@@ -40,6 +41,14 @@ submit until every box is ticked.** Nothing here has been submitted.
 - [ ] No telemetry or network calls on its own: the add-on talks to the API only when the game calls it (true: the
       autoload does nothing until `configure()` and a call).
 - [ ] The plugin enables and disables cleanly (adds and removes the `SplatterVault` autoload).
+
+## What the Godot Asset Store needs (store.godotengine.org)
+
+- [x] `addons/splattervault/` holds `LICENSE` (full MIT text, 2026 SplatterVault) and a `README.md`.
+- [ ] Upload zip: only `addons/splattervault/` (`git archive --format=zip -o splattervault-godot-<version>.zip HEAD`
+      gives exactly that, thanks to `.gitattributes`). Install it into an empty project and check the autoload loads.
+- [ ] Listing: English name, a description, tags that do not repeat the name, a 16:9 thumbnail, screenshots, Godot
+      4.2, MIT, source link, AI-usage disclosure.
 
 ## Each release after that
 
